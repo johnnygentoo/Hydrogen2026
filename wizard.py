@@ -76,7 +76,7 @@ class BakeWorker(QThread):
             def flush(self):
                 pass
 
-        old_stdout = sys.stdout
+        old_stdout = sys.stdout if sys.stdout is not None else _NullStream()
         sys.stdout = Tee(self.log.emit)
         try:
             result = core.bake(
@@ -631,7 +631,31 @@ class HydrogenWizard(QWizard):
             self.addPage(page)
 
 
+class _NullStream:
+    """
+    PyInstaller --windowed builds run with no console, so sys.stdout and
+    sys.stderr are None.
+
+    A bare print() against None is silently ignored by CPython, so this is not
+    the instant crash it looks like -- but any direct sys.stdout.write() or
+    .flush() does raise AttributeError, and BakeWorker saves and restores
+    sys.stdout around its log capture. Substituting a sink keeps every one of
+    those paths valid rather than relying on print()'s tolerance.
+    """
+
+    def write(self, _):
+        pass
+
+    def flush(self):
+        pass
+
+
 def main():
+    if sys.stdout is None:
+        sys.stdout = _NullStream()
+    if sys.stderr is None:
+        sys.stderr = _NullStream()
+
     app = QApplication(sys.argv)
     app.setApplicationName("Hydrogen 2026")
     w = HydrogenWizard()
