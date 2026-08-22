@@ -89,15 +89,48 @@ def build_road_network(map_size, style_preset, rng, city_density=2, town_density
     towns = TOWN_SCALE.get(town_density, 1.0)
     roads = []
 
-    def side_streets(anchors, per_anchor):
-        for hx, hz in anchors:
-            for _ in range(per_anchor):
-                length = rng.randint(map_size // 14, map_size // 6)
-                sign = rng.choice([-1, 1])
-                if rng.random() < 0.5:
-                    roads.append(_polyline([(hx, hz), (hx + sign * length, hz)]))
-                else:
-                    roads.append(_polyline([(hx, hz), (hx, hz + sign * length)]))
+    def branch_streets(trunk, count, spacing):
+        """
+        Hangs side streets off the existing trunk roads as T junctions.
+
+        Anchoring every side street to the hub itself stacks them all on one
+        point: six streets sharing an origin means their first lots all fight for
+        the same ground, and on a 4096 map that was 999 of 1503 rejections.
+        Spreading the origins along the trunk is both denser and what a street
+        network actually looks like.
+        """
+        anchors = []
+        for line in trunk:
+            for (ax, az), (bx, bz) in zip(line, line[1:]):
+                seg = float(np.hypot(bx - ax, bz - az))
+                if seg < 2 * ROAD_HALF_WIDTH:
+                    continue
+                ux, uz = (bx - ax) / seg, (bz - az) / seg
+                # At least two junctions per trunk segment even when the hubs
+                # landed close together: a fixed spacing starves short trunks,
+                # which is how the suburban preset ended up with 6 roads.
+                steps = max(2, int(seg // spacing))
+                for i in range(1, steps):
+                    t = seg * i / steps
+                    anchors.append((ax + ux * t, az + uz * t, -uz, ux))
+
+        if not anchors:
+            return []
+        rng.shuffle(anchors)
+        made = []
+        for ax, az, px, pz in anchors[:count]:
+            # Branch on both sides: a T junction is two streets, not one, and it
+            # doubles the available kerb for free.
+            for sign in (1, -1):
+                length = rng.randint(map_size // 16, map_size // 7)
+                ex = max(-half + 8, min(half - 8, ax + sign * px * length))
+                ez = max(-half + 8, min(half - 8, az + sign * pz * length))
+                if np.hypot(ex - ax, ez - az) < 3 * ROAD_HALF_WIDTH:
+                    continue
+                line = _polyline([(ax, az), (ex, ez)])
+                roads.append(line)
+                made.append(line)
+        return made
 
     if style_preset == PRESET_CHICAGO:
         base = max(140, int(map_size / (10 * max(cities, 0.35))))
@@ -131,10 +164,17 @@ def build_road_network(map_size, style_preset, rng, city_density=2, town_density
     if len(hubs) > 2:
         roads.append(_polyline([hubs[-1], hubs[0]]))
 
-    # Through roads alone cannot host a city. Side streets hanging off each hub
-    # are what give the packer enough kerb to fill.
+    # Through roads alone cannot host a city. Side streets branching off them are
+    # what give the packer enough kerb to fill.
     per_hub = {PRESET_MORIOH: 8, PRESET_WASTELAND: 4}.get(style_preset, 6)
-    side_streets(hubs, max(0, int(round(per_hub * towns))))
+    count = max(0, int(round(per_hub * towns * len(hubs))))
+    spacing = max(120, map_size // 24)
+    streets = branch_streets(list(roads), count, spacing)
+
+    if style_preset == PRESET_MORIOH and streets and towns > 0:
+        # Suburbs are mostly cul-de-sacs hanging off other side streets, so give
+        # the residential preset a second level of sprawl.
+        branch_streets(streets, max(4, count // 2), spacing)
 
     return roads
 

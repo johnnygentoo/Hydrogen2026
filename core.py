@@ -1,0 +1,219 @@
+"""
+UI-agnostic map generation.
+
+Both front ends -- the GTK app on Linux and the Qt wizard -- are thin shells
+over BakeSettings and bake(). Keeping the pipeline out of the widget code is
+what lets a second UI exist without forking the logic.
+"""
+import os
+import random
+import time
+from dataclasses import dataclass, field, replace
+
+import numpy as np
+from PIL import Image
+
+import boilerplate
+import map_generator
+import paths
+import poi_packer
+import poi_parser
+
+Image.MAX_IMAGE_PIXELS = None
+
+WORLD_SIZES = [4096, 8192, 10240, 16384]
+ELEVATION_LABELS = ["Flat", "Smooth Hills", "Default", "Mountainous", "Extreme"]
+WATER_LABELS = ["None", "Ponds Only", "Lakes", "Rivers & Lakes"]
+PRESET_LABELS = ["Standard Generation", "Morioh (Suburban Paradise)",
+                 "Mega-City One (Judge Dredd)", "Chicago (Grid Block)",
+                 "Wasteland Nightmare"]
+CITY_LABELS = ["None", "Few", "Default", "Many", "Mega Cities"]
+TOWN_LABELS = ["None", "Few", "Default", "Many"]
+BIOME_LABELS = ["None", "Sparse", "Normal", "Heavy", "All"]
+BIOME_KEYS = ["forest", "wasteland", "desert", "snow"]
+
+# Measured on a 4096 and an 8192 bake; used for the size estimates the wizard
+# shows so nobody starts a 16384 map without knowing what they signed up for.
+_SECONDS_PER_MPIXEL = 21.0 / (8192 * 8192 / 1e6)
+
+
+@dataclass
+class BakeSettings:
+    world_name: str = "Hydrogen_World_01"
+    size: int = 8192
+    elevation: int = 2
+    water: int = 3
+    preset: int = 0
+    cities: int = 2
+    towns: int = 2
+    biomes: dict = field(default_factory=lambda: {k: 2 for k in BIOME_KEYS})
+    mod_paths: list = field(default_factory=list)
+    target_pois: int = 1500
+    seed: int = None
+    output_dir: str = None
+
+    def resolved_output_dir(self):
+        return self.output_dir or paths.world_dir(self.world_name)
+
+    def estimated_seconds(self):
+        return max(2.0, _SECONDS_PER_MPIXEL * (self.size ** 2) / 1e6)
+
+    def estimated_disk_mb(self):
+        # dtm.raw is 2 bytes/px; the four splats and biomes compress hard but
+        # radiation and splat1 are large flat images.
+        return (self.size ** 2 * 2) / 1048576 * 1.6
+
+
+@dataclass
+class BakeResult:
+    world_dir: str
+    biome_png: str
+    dtm_png: str
+    splat_png: str
+    prefabs_xml: str
+    poi_count: int
+    poi_capacity: int
+    elapsed: float
+    warnings: list = field(default_factory=list)
+
+
+class BakeCancelled(Exception):
+    pass
+
+
+def validate(settings):
+    """Returns a list of human-readable problems, empty if good to go."""
+    problems = []
+    name = (settings.world_name or "").strip()
+    if not name:
+        problems.append("Enter a world name.")
+    elif any(c in name for c in '\\/:*?"<>|'):
+        problems.append('World name cannot contain \\ / : * ? " < > |')
+    if settings.size not in WORLD_SIZES:
+        problems.append(f"World size must be one of {WORLD_SIZES}.")
+    if not settings.mod_paths:
+        problems.append("Select at least one POI source.")
+    if sum(settings.biomes.values()) == 0:
+        problems.append("At least one biome must be above None.")
+    return problems
+
+
+def estimate_poi_capacity(settings):
+    """
+    How many POIs the chosen road network can physically hold.
+
+    Cheap enough to call on every dropdown change: it builds the road polylines
+    but never touches the terrain or the occupancy grid.
+    """
+    rng = random.Random(settings.seed)
+    roads = poi_packer.build_road_network(
+        settings.size, settings.preset, rng,
+        city_density=settings.cities, town_density=settings.towns)
+    total = sum(float(np.hypot(b[0] - a[0], b[1] - a[1]))
+                for a, b in poi_packer._segments(roads))
+    # 37 blocks is the mean footprint of the vanilla POI set.
+    return int(2.0 * total / (37.0 + poi_packer.LOT_GAP))
+
+
+def preview_biomes(settings, size=512):
+    """Fast thumbnail for the wizard's live preview. Returns (dtm, biome) arrays."""
+    scratch = None
+    import tempfile
+    scratch = tempfile.mkdtemp(prefix="hydrogen_preview_")
+    try:
+        _, _, h = map_generator.generate_heightmap(
+            scratch, size=size, water_mode=settings.water,
+            elev_mode=settings.elevation)
+        bp = map_generator.generate_biomes(
+            scratch, size=size, weights=dict(settings.biomes),
+            height_array=h, water_mode=settings.water)
+        biome = np.array(Image.open(bp).convert("RGB"))
+        return h, biome
+    finally:
+        import shutil
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
+    """
+    Runs the full pipeline. on_progress(step, total, message) is called before
+    each stage; should_cancel() is polled between stages and raises
+    BakeCancelled if it returns True.
+    """
+    problems = validate(settings)
+    if problems:
+        raise ValueError("; ".join(problems))
+
+    start = time.time()
+    warnings = []
+    target = settings.resolved_output_dir()
+    poi_db_path = poi_db_path or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "poi_db.json")
+
+    steps = ["Scanning POIs", "Baking heightmap", "Baking biomes",
+             "Baking splat maps", "Packing cities", "Writing world files"]
+    total = len(steps)
+
+    def step(i):
+        if should_cancel and should_cancel():
+            raise BakeCancelled()
+        if on_progress:
+            on_progress(i, total, steps[i])
+
+    os.makedirs(target, exist_ok=True)
+
+    step(0)
+    pois = poi_parser.build_poi_database(settings.mod_paths, poi_db_path)
+    if not pois:
+        raise RuntimeError(
+            "No usable POIs were found in the selected folders. Check that the "
+            "game install path is correct and that mods contain a Prefabs folder.")
+
+    step(1)
+    _, dtm_png, height = map_generator.generate_heightmap(
+        target, size=settings.size, water_mode=settings.water,
+        elev_mode=settings.elevation)
+
+    step(2)
+    biome_png = map_generator.generate_biomes(
+        target, size=settings.size, weights=dict(settings.biomes),
+        height_array=height, water_mode=settings.water)
+
+    step(3)
+    splat_png = map_generator.generate_splatmaps(
+        target, size=settings.size, height_array=height)
+
+    biome_rgb = np.array(Image.open(biome_png).convert("RGB"))
+    water = np.all(biome_rgb == np.array(map_generator.BIOME_COLORS["water"],
+                                         dtype=np.uint8), axis=-1)
+
+    step(4)
+    prefabs = poi_packer.pack_cities(
+        target, map_size=settings.size, poi_db_path=poi_db_path,
+        style_preset=settings.preset, target_pois=settings.target_pois,
+        water_mask=water, seed=settings.seed,
+        city_density=settings.cities, town_density=settings.towns)
+
+    placed = 0
+    with open(prefabs) as f:
+        placed = sum(1 for line in f if "<decoration" in line)
+
+    step(5)
+    boilerplate.bake_boilerplate(
+        target, settings.world_name, size=settings.size,
+        height_array=height, biome_array=biome_rgb)
+
+    capacity = estimate_poi_capacity(settings)
+    if placed < min(settings.target_pois, capacity) * 0.7:
+        warnings.append(
+            f"Only {placed} POIs were placed. The road network for this preset "
+            f"caps out near {capacity}; raise Cities/Towns or the world size.")
+    if float(water.mean()) > 0.35:
+        warnings.append(
+            f"Water covers {100 * water.mean():.0f}% of the map, which leaves "
+            f"less room for towns. Lower the Water Bodies setting for more land.")
+
+    return BakeResult(
+        world_dir=target, biome_png=biome_png, dtm_png=dtm_png,
+        splat_png=splat_png, prefabs_xml=prefabs, poi_count=placed,
+        poi_capacity=capacity, elapsed=time.time() - start, warnings=warnings)
