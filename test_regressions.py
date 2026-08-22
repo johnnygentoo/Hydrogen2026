@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""
+Regression tests for the bugs fixed on the fix/first-run-and-packer branch.
+
+Each test names the defect it guards. Run with `make test`.
+No pytest dependency: this runs anywhere the app itself runs.
+"""
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+
+import numpy as np
+from PIL import Image
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import boilerplate
+import map_generator as mg
+import poi_packer
+import poi_parser
+
+Image.MAX_IMAGE_PIXELS = None
+DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "poi_db.json")
+SIZE = 1024
+
+_results = []
+
+
+def test(name):
+    def deco(fn):
+        _results.append((name, fn))
+        return fn
+    return deco
+
+
+@test("heightmap: no uint16 wraparound from bicubic ringing")
+def t_wraparound(tmp):
+    for elev in range(5):
+        lo, hi, _ = mg.ELEVATION_BANDS[elev]
+        _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=3, elev_mode=elev)
+        assert h.max() <= hi + 1, f"elev {elev}: max {h.max()} exceeds band ceiling {hi}"
+        assert h.min() >= 0, f"elev {elev}: min {h.min()} is negative"
+        # 65535 is the wraparound signature of a negative float cast to uint16
+        assert (h == 65535).sum() == 0, f"elev {elev}: {(h == 65535).sum()} pixels wrapped"
+
+
+@test("generators create their own output directory (first-run crash)")
+def t_makedirs(tmp):
+    fresh = os.path.join(tmp, "never_existed")
+    assert not os.path.exists(fresh)
+    _, _, h = mg.generate_heightmap(fresh, size=SIZE)
+    mg.generate_biomes(fresh, size=SIZE, height_array=h)
+    mg.generate_splatmaps(fresh, size=SIZE, height_array=h)
+    boilerplate.bake_boilerplate(fresh, "x", size=SIZE, height_array=h)
+
+
+@test("elevation dropdown changes the terrain")
+def t_elevation(tmp):
+    relief = []
+    for elev in (0, 2, 4):
+        _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=0, elev_mode=elev)
+        relief.append(float(h.max() - h.min()))
+    assert relief[0] < relief[1] < relief[2], f"relief not monotonic: {relief}"
+
+
+@test("splat maps: all four exist, RGBA, splat3 sparse and blue-free")
+def t_splats(tmp):
+    _, _, h = mg.generate_heightmap(tmp, size=SIZE)
+    mg.generate_splatmaps(tmp, size=SIZE, height_array=h)
+    for n in ("splat1", "splat2", "splat3", "splat4"):
+        a = np.array(Image.open(os.path.join(tmp, f"{n}.png")))
+        assert a.shape == (SIZE, SIZE, 4), f"{n} is {a.shape}, expected RGBA"
+    s1 = np.array(Image.open(os.path.join(tmp, "splat1.png")))
+    assert (s1[:, :, 0] == 255).all(), "splat1 red channel must be a full base layer"
+    s3 = np.array(Image.open(os.path.join(tmp, "splat3.png")))
+    assert s3[:, :, 2].max() == 0, "splat3 blue is unused in every shipped world"
+    cov = float((s3[:, :, 3] > 0).mean())
+    assert cov < 0.10, f"splat3 covers {cov:.1%}; shipped worlds are ~2%"
+
+
+@test("radiation border is exactly 1px, matching shipped worlds")
+def t_radiation(tmp):
+    boilerplate.generate_radiation(tmp, SIZE)
+    a = np.array(Image.open(os.path.join(tmp, "radiation.png")))
+    assert a.shape == (SIZE, SIZE, 4), f"radiation is {a.shape}, expected RGBA"
+    assert int((a[:, :, 0] > 0).sum()) == 4 * SIZE - 4, "border is not 1px"
+
+
+@test("spawnpoints carry real terrain heights, not y=0")
+def t_spawnpoints(tmp):
+    _, _, h = mg.generate_heightmap(tmp, size=SIZE)
+    boilerplate.generate_spawnpoints(tmp, SIZE, count=15, height_array=h)
+    txt = open(os.path.join(tmp, "spawnpoints.xml")).read()
+    pts = re.findall(r'position="(-?\d+),([\d.]+),(-?\d+)"', txt)
+    assert pts, "no spawnpoints written"
+    for x, y, z in pts:
+        expected = h[int(z) + SIZE // 2, int(x) + SIZE // 2] / 256.0 + 1.0
+        assert abs(float(y) - expected) < 0.01, f"spawn Y {y} != terrain {expected:.3f}"
+
+
+@test("checksums.txt is CRC32 (verified against shipped Pregen08k01)")
+def t_checksums(tmp):
+    import zlib
+    boilerplate.generate_map_info(tmp, "x", SIZE)
+    boilerplate.write_checksums(tmp)
+    lines = dict(l.strip().split("=") for l in
+                 open(os.path.join(tmp, "checksums.txt")) if "=" in l)
+    body = open(os.path.join(tmp, "map_info.xml"), "rb").read()
+    assert lines["map_info.xml"] == str(zlib.crc32(body) & 0xFFFFFFFF)
+
+
+@test("poi_parser rejects Parts/Test/RWGTiles and keeps mod POIs")
+def t_parser(tmp):
+    pois = json.load(open(DB))
+    assert pois, "poi_db.json is empty"
+    for p in pois:
+        for bad in ("/Parts/", "/Test/", "/RWGTiles/"):
+            assert bad not in p["path"], f"{p['name']} came from {bad}"
+        assert not p["name"].lower().startswith(("part_", "rwg_tile"))
+
+
+@test("poi_parser will not overwrite a good database with an empty one")
+def t_no_clobber(tmp):
+    db = os.path.join(tmp, "db.json")
+    json.dump([{"name": "keep", "path": "/x", "size_x": 10, "size_z": 10,
+                "tags": [], "zoning": "none", "townships": "any"}], open(db, "w"))
+    before = os.path.getsize(db)
+    poi_parser.build_poi_database(["/definitely/not/here"], db)
+    assert os.path.getsize(db) == before, "database was clobbered"
+
+
+@test("every preset builds a road network (Mega-City drew zero)")
+def t_roads(tmp):
+    import random
+    for preset in range(5):
+        roads = poi_packer.build_road_network(4096, preset, random.Random(1))
+        assert roads, f"preset {preset} produced no roads"
+        segs = sum(1 for _ in poi_packer._segments(roads))
+        assert segs >= 4, f"preset {preset} produced only {segs} segments"
+
+
+@test("rotated POIs reserve the correct footprint (no overlaps)")
+def t_no_overlap(tmp):
+    db = {p["name"]: p for p in json.load(open(DB))}
+    for preset in range(5):
+        path = poi_packer.pack_cities(tmp, map_size=2048, poi_db_path=DB,
+                                      style_preset=preset, seed=3, target_pois=400)
+        grid = np.zeros((2048, 2048), dtype=bool)
+        n = 0
+        for m in re.finditer(
+                r'name="([^"]+)" position="(-?\d+),0,(-?\d+)" rotation="(\d)"',
+                open(path).read()):
+            name, x, z, rot = m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4))
+            p = db[name]
+            fx, fz = (p["size_x"], p["size_z"]) if rot % 2 == 0 else (p["size_z"], p["size_x"])
+            gx, gz = x + 1024, z + 1024
+            assert 0 <= gx and 0 <= gz and gx + fx <= 2048 and gz + fz <= 2048, \
+                f"preset {preset}: {name} is out of bounds"
+            sub = grid[gz:gz + fz, gx:gx + fx]
+            assert not sub.any(), f"preset {preset}: {name} overlaps a neighbour"
+            sub[:] = True
+            n += 1
+        assert n > 0, f"preset {preset} placed nothing"
+
+
+@test("water mask keeps POIs out of lakes")
+def t_water(tmp):
+    _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=3)
+    bp = mg.generate_biomes(tmp, size=SIZE, height_array=h, water_mode=3)
+    rgb = np.array(Image.open(bp).convert("RGB"))
+    water = np.all(rgb == np.array(mg.BIOME_COLORS["water"], dtype=np.uint8), axis=-1)
+    if not water.any():
+        return
+    db = {p["name"]: p for p in json.load(open(DB))}
+    path = poi_packer.pack_cities(tmp, map_size=SIZE, poi_db_path=DB, style_preset=3,
+                                  water_mask=water, seed=5, target_pois=200)
+    for m in re.finditer(r'name="([^"]+)" position="(-?\d+),0,(-?\d+)" rotation="(\d)"',
+                         open(path).read()):
+        name, x, z, rot = m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4))
+        p = db[name]
+        fx, fz = (p["size_x"], p["size_z"]) if rot % 2 == 0 else (p["size_z"], p["size_x"])
+        gx, gz = x + SIZE // 2, z + SIZE // 2
+        assert not water[gz:gz + fz, gx:gx + fx].any(), f"{name} is in the water"
+
+
+@test("a full bake produces every world file 7DTD expects")
+def t_world_files(tmp):
+    _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=2)
+    bp = mg.generate_biomes(tmp, size=SIZE, height_array=h, water_mode=2)
+    mg.generate_splatmaps(tmp, size=SIZE, height_array=h)
+    rgb = np.array(Image.open(bp).convert("RGB"))
+    poi_packer.pack_cities(tmp, map_size=SIZE, poi_db_path=DB, style_preset=3,
+                           seed=9, target_pois=100)
+    boilerplate.bake_boilerplate(tmp, "T", size=SIZE, height_array=h, biome_array=rgb)
+    required = {"biomes.png", "checksums.txt", "dtm.raw", "map_info.xml",
+                "prefabs.xml", "radiation.png", "spawnpoints.xml",
+                "splat1.png", "splat2.png", "splat3.png", "splat4.png",
+                "water_info.xml"}
+    missing = required - set(os.listdir(tmp))
+    assert not missing, f"missing world files: {sorted(missing)}"
+    assert os.path.getsize(os.path.join(tmp, "dtm.raw")) == SIZE * SIZE * 2
+
+
+def main():
+    import io, contextlib
+    passed = failed = 0
+    for name, fn in _results:
+        tmp = tempfile.mkdtemp(prefix="hydrogen_test_")
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                fn(tmp)
+            print(f"  PASS  {name}")
+            passed += 1
+        except AssertionError as e:
+            print(f"  FAIL  {name}\n          {e}")
+            failed += 1
+        except Exception as e:
+            print(f"  ERROR {name}\n          {type(e).__name__}: {e}")
+            failed += 1
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    print(f"\n{passed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

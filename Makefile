@@ -1,17 +1,25 @@
-.PHONY: install uninstall
+PREFIX ?= /usr/local
+APPDIR := $(CURDIR)
+
+.PHONY: install uninstall test
 
 install:
-	@echo "Installing Hydrogen2026 to /usr/local/bin..."
-	@echo '#!/bin/bash' > /usr/local/bin/hydrogen
-	@echo 'cd /home/kami/Hydrogen2026 && python3 main.py "$$@"' >> /usr/local/bin/hydrogen
-	@chmod +x /usr/local/bin/hydrogen
-	@cp hydrogen2026.desktop /usr/share/applications/
-	@update-desktop-database /usr/share/applications/ || true
-	@echo "Installed successfully! You can now launch it via Rofi or type 'hydrogen'."
+	@echo "Installing Hydrogen2026 from $(APPDIR) to $(PREFIX)/bin..."
+	@install -d $(DESTDIR)$(PREFIX)/bin
+	@printf '#!/bin/bash\ncd %s && exec python3 main.py "$$@"\n' '$(APPDIR)' \
+		> $(DESTDIR)$(PREFIX)/bin/hydrogen
+	@chmod +x $(DESTDIR)$(PREFIX)/bin/hydrogen
+	@install -d $(DESTDIR)/usr/share/applications
+	@install -m 644 hydrogen2026.desktop $(DESTDIR)/usr/share/applications/
+	@update-desktop-database $(DESTDIR)/usr/share/applications/ 2>/dev/null || true
+	@echo "Installed. Launch via Rofi or run 'hydrogen'."
 
 uninstall:
 	@echo "Uninstalling Hydrogen2026..."
-	@rm -f /usr/local/bin/hydrogen
-	@rm -f /usr/share/applications/hydrogen2026.desktop
-	@update-desktop-database /usr/share/applications/ || true
-	@echo "Uninstalled successfully."
+	@rm -f $(DESTDIR)$(PREFIX)/bin/hydrogen
+	@rm -f $(DESTDIR)/usr/share/applications/hydrogen2026.desktop
+	@update-desktop-database $(DESTDIR)/usr/share/applications/ 2>/dev/null || true
+	@echo "Uninstalled."
+
+test:
+	@python3 test_regressions.py

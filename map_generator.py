@@ -186,40 +186,43 @@ def generate_splatmaps(world_dir, size, height_array):
     if max_slope > 0:
         slope /= max_slope
 
-    # splat1: opaque base layer
-    splat1 = np.zeros((size, size, 4), dtype=np.uint8)
-    splat1[:, :, 0] = 255
+    # Build and release one map at a time. Holding all four RGBA arrays at once
+    # costs 4 * size^2 * 4 bytes, which is 4.3 GB on a 16384 map before the
+    # heightmap and biome arrays are counted.
+    def write(name, fill):
+        arr = np.zeros((size, size, 4), dtype=np.uint8)
+        fill(arr)
+        path = os.path.join(world_dir, f"{name}.png")
+        Image.fromarray(arr, mode="RGBA").save(path)
+        del arr
+        return path
 
-    # splat2: unused by the shipped worlds, but the file must exist
-    splat2 = np.zeros((size, size, 4), dtype=np.uint8)
-
-    # splat3: sparse rock detail on steep ground only, in the channels vanilla uses.
-    # The cut is a percentile, not a fixed slope value, so coverage stays near the
-    # ~2% the shipped worlds use regardless of the elevation settings chosen.
-    splat3 = np.zeros((size, size, 4), dtype=np.uint8)
+    # splat3: sparse rock detail on steep ground only, in the channels vanilla
+    # uses. The cut is a percentile, not a fixed slope value, so coverage stays
+    # near the ~2% the shipped worlds use whatever the elevation setting.
     cut = float(_percentile_thresholds(slope, [SPLAT3_PERCENTILE])[0])
     ceiling = float(slope.max())
     if ceiling > cut:
         steep = np.clip((slope - cut) / (ceiling - cut), 0.0, 1.0)
     else:
         steep = np.zeros_like(slope)
-    splat3[:, :, 0] = (steep * 255).astype(np.uint8)   # rock
-    splat3[:, :, 3] = (steep * 255).astype(np.uint8)   # coverage/alpha
+    del slope
+    steep8 = (steep * 255).astype(np.uint8)
     coverage = 100.0 * float((steep > 0).mean())
+    del steep
 
-    # splat4: B channel only, left empty
-    splat4 = np.zeros((size, size, 4), dtype=np.uint8)
+    def fill_splat3(arr):
+        arr[:, :, 0] = steep8   # rock
+        arr[:, :, 3] = steep8   # coverage/alpha
 
-    paths = {}
-    for name, arr in (("splat1", splat1), ("splat2", splat2),
-                      ("splat3", splat3), ("splat4", splat4)):
-        p = os.path.join(world_dir, f"{name}.png")
-        Image.fromarray(arr, mode="RGBA").save(p)
-        paths[name] = p
+    write("splat1", lambda a: a[:, :, 0].fill(255))   # opaque base layer
+    write("splat2", lambda a: None)                   # zero in every shipped world
+    splat3_path = write("splat3", fill_splat3)
+    write("splat4", lambda a: None)                   # B channel only, left empty
 
     print(f"[Hydrogen2026] splat maps baked in {time.time() - start:.2f}s "
           f"(splat3 coverage {coverage:.1f}%).")
-    return paths["splat3"]
+    return splat3_path
 
 
 if __name__ == "__main__":
