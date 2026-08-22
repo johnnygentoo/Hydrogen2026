@@ -7,6 +7,14 @@ import numpy as np
 # Gap left between neighbouring lots, in blocks.
 LOT_GAP = 4
 
+# Tags that mark a POI as belonging out in the country rather than in a town.
+WILDERNESS_TAGS = ("wilderness", "rural", "countryresidential", "countrytown",
+                   "oldwest", "farm")
+
+# Wilderness POIs per million blocks when not specified. Real worlds carry
+# 79-171 POIs per million blocks in total; this is the out-of-town share.
+WILDERNESS_PER_MBLOCK = 22
+
 # Half-width of a road surface, in blocks.
 ROAD_HALF_WIDTH = 5
 
@@ -196,7 +204,7 @@ def _segments(roads):
 
 def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_preset=0,
                 target_pois=1500, water_mask=None, seed=None,
-                city_density=2, town_density=2):
+                city_density=2, town_density=2, wilderness_pois=None):
     """
     Places POIs into lots along the road network and writes prefabs.xml.
 
@@ -255,6 +263,9 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
     print(f"[Hydrogen2026] Packing {map_size}x{map_size}, preset {style_preset}, "
           f"pool {len(pool)} POIs ({len(traders)} traders).")
 
+    if wilderness_pois is None:
+        wilderness_pois = int(WILDERNESS_PER_MBLOCK * (map_size ** 2) / 1e6)
+
     grid = OccupancyGrid(map_size)
     roads = build_road_network(map_size, style_preset, rng,
                                city_density=city_density,
@@ -303,7 +314,14 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
 
     # --- Lot pass: walk each road segment, filling both kerbs ---
     rejected = 0
-    for (x0, z0), (x1, z1) in _segments(roads):
+    # Shuffle the segment order. Walking segments in generation order means a
+    # target reached part-way leaves the network visibly half-built: the Chicago
+    # grid filled its top-left densely and left the right side with horizontal
+    # streets only. Randomising the order spreads any shortfall evenly instead
+    # of concentrating it in one corner.
+    ordered = list(_segments(roads))
+    rng.shuffle(ordered)
+    for (x0, z0), (x1, z1) in ordered:
         if len(placed) >= target_pois:
             break
         dx, dz = x1 - x0, z1 - z0
@@ -350,6 +368,35 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
                 else:
                     rejected += 1
                     cursor += max(8.0, along / 2.0)
+
+    # --- Wilderness pass ---
+    # Road-side lots alone leave a dead ring around every map: measured p95
+    # radial spread was 0.72 against 0.98 in Pregen08k01 and New-York-Undead-III,
+    # both of which carry POIs right out to the edge. Real maps scatter
+    # wilderness POIs across everything the road network does not reach.
+    wilderness = [p for p in valid
+                  if any(t in p.get("tags", []) for t in WILDERNESS_TAGS)]
+    if not wilderness:
+        wilderness = regular
+    scattered = 0
+    if wilderness and wilderness_pois > 0:
+        margin = 64
+        limit = half - margin
+        for _ in range(wilderness_pois * 12):
+            if scattered >= wilderness_pois:
+                break
+            poi = rng.choice(wilderness)
+            rot = rng.randint(0, 3)
+            fx, fz = footprint(poi, rot)
+            x = rng.randint(-limit, limit - fx)
+            z = rng.randint(-limit, limit - fz)
+            # Keep a little clear space so wilderness POIs do not butt up against
+            # town lots or each other.
+            if not grid.can_place(x - 8, z - 8, fx + 16, fz + 16):
+                continue
+            if try_place(poi, x, z, rot):
+                scattered += 1
+        print(f"[Hydrogen2026] Wilderness pass placed {scattered} POIs.")
 
     with open(out_path, "w") as xml:
         xml.write('<?xml version="1.0" encoding="UTF-8"?>\n')
