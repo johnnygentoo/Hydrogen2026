@@ -266,9 +266,12 @@ def t_worldcheck_incomplete(tmp):
     codes = {p.code for p in problems}
     assert "incomplete" in codes, "an unfinished world must be reported as such"
     missing = {p.message.split()[0] for p in problems if p.code == "missing-file"}
-    for f in ("map_info.xml", "prefabs.xml", "spawnpoints.xml",
-              "radiation.png", "water_info.xml", "checksums.txt"):
+    for f in ("map_info.xml", "prefabs.xml", "spawnpoints.xml", "radiation.png"):
         assert f in missing, f"{f} should be reported missing"
+    # checksums.txt and water_info.xml are NOT required: the game writes the
+    # former on first load, and the reference community world ships neither.
+    for f in ("checksums.txt", "water_info.xml", "splat1.png", "splat2.png"):
+        assert f not in missing, f"{f} must not be reported as required"
 
 
 @test("worldcheck rejects a non-vanilla biome colour")
@@ -282,6 +285,30 @@ def t_worldcheck_palette(tmp):
     problems = worldcheck.check_world(tmp)
     bad = [p for p in problems if p.code == "biome-unknown-colour"]
     assert len(bad) == 3, f"expected 3 invalid colours, got {len(bad)}"
+
+
+@test("worldcheck passes the worlds the game itself ships and loads")
+def t_worldcheck_calibration(tmp):
+    # Calibration against ground truth. Pregen08k01 is a Valve world;
+    # New-York-Undead-III-SE is a community world the game log confirms loading.
+    # If the validator cannot pass these, its rules are wrong, not the world.
+    import paths as _paths
+    game = _paths.find_game_dir()
+    if not game:
+        return
+    refs = [
+        os.path.join(game, "Data", "Worlds", "Pregen08k01"),
+        os.path.join(game, "Mods", "New-York-Undead-III-Map-Bundle",
+                     "Worlds", "New-York-Undead-III-SE"),
+    ]
+    for ref in refs:
+        if not os.path.isdir(ref):
+            continue
+        errors = [p for p in worldcheck.check_world(ref)
+                  if p.severity == worldcheck.ERROR]
+        assert not errors, \
+            f"{os.path.basename(ref)} is known-good but reported: " \
+            f"{[str(e) for e in errors]}"
 
 
 @test("worldcheck passes a freshly generated world")

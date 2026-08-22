@@ -24,18 +24,34 @@ ERROR, WARN, INFO = "ERROR", "WARN", "INFO"
 # Written by core.bake() while a run is in flight and removed on success.
 INCOMPLETE_MARKER = ".hydrogen-incomplete"
 
-# Present in every shipped world.
+# Established empirically from New-York-Undead-III-SE, a community-made world
+# that the game log confirms loading successfully. Its file dates split cleanly:
+# everything the author shipped carries an old date, and everything the game
+# wrote on first load shares one timestamp. That world does NOT contain
+# splat1.png, splat2.png or water_info.xml and loads regardless, so those are
+# not required despite the Valve pregens carrying them.
 REQUIRED = [
-    "biomes.png", "checksums.txt", "dtm.raw", "map_info.xml", "prefabs.xml",
-    "radiation.png", "spawnpoints.xml", "splat1.png", "splat2.png",
-    "splat3.png", "splat4.png", "water_info.xml",
+    "biomes.png", "dtm.raw", "map_info.xml", "prefabs.xml",
+    "radiation.png", "spawnpoints.xml", "splat3.png", "splat4.png",
 ]
 
-# Written by the game on first load, not by a map tool. Absence is fine.
+# Present in the shipped pregens but absent from a world that loads fine.
+# Harmless to write; not an error to omit.
+OPTIONAL = {"splat1.png", "splat2.png", "water_info.xml"}
+
+# Written by the game itself on first load -- in the reference world all of
+# these share a single timestamp, hours newer than any authored file.
 GAME_DERIVED = {
-    "main.ttw", "main.ttw.bak", "dtm_processed.raw", "splat3_half.png",
+    "main.ttw.bak", "checksums.txt", "dtm_processed.raw", "splat3_half.png",
     "splat3_processed.png", "splat4_half.png", "splat4_processed.png",
 }
+
+# Both known-good worlds ship a main.ttw and we do not generate one. Its format
+# is versioned (V 2.0 and V 2.1 have different layouts) and it carries real tile
+# data -- 335 KB in Pregen08k01 against a 238-byte minimal file in the mod world.
+# Fabricating one from a partial reading of the format could crash the game
+# rather than fail cleanly, so it is reported, not invented.
+TILE_WORLD_FILE = "main.ttw"
 
 # The complete biome palette, sampled from all three shipped worlds.
 VANILLA_BIOMES = {
@@ -101,7 +117,22 @@ def check_world(world_dir, deep=True):
         problems.append(Problem(ERROR, "missing-file",
                                 f"{f} is missing; the game needs it."))
 
-    unexpected = present - set(REQUIRED) - GAME_DERIVED - {INCOMPLETE_MARKER}
+    if TILE_WORLD_FILE not in present:
+        problems.append(Problem(
+            WARN, "no-main-ttw",
+            "main.ttw is absent. Both known-good worlds ship one and Hydrogen "
+            "does not generate it. Whether the game requires it for a hand-made "
+            "world is unverified -- if this world fails to load, this is the "
+            "first thing to suspect."))
+
+    for f in sorted(OPTIONAL - present):
+        problems.append(Problem(
+            INFO, "optional-absent",
+            f"{f} is absent. The shipped pregens have it, but a community world "
+            f"that loads correctly does not, so this is informational."))
+
+    unexpected = (present - set(REQUIRED) - GAME_DERIVED - OPTIONAL
+                  - {INCOMPLETE_MARKER, TILE_WORLD_FILE})
     for f in sorted(unexpected):
         size = os.path.getsize(os.path.join(world_dir, f))
         problems.append(Problem(
@@ -149,6 +180,8 @@ def check_world(world_dir, deep=True):
     # --- images ---
     for name in ("biomes.png", "radiation.png", "splat1.png", "splat2.png",
                  "splat3.png", "splat4.png"):
+        if name in OPTIONAL and name not in present:
+            continue
         p = os.path.join(world_dir, name)
         if not os.path.isfile(p):
             continue
@@ -167,8 +200,11 @@ def check_world(world_dir, deep=True):
                     ERROR, "image-size-mismatch",
                     f"{name} is {w}x{w} but the map is {size}x{size}."))
             if im.mode != "RGBA":
-                problems.append(Problem(WARN, "image-mode",
-                                        f"{name} is {im.mode}; shipped worlds use RGBA."))
+                # The Valve pregens are all RGBA, but the community world that
+                # loads correctly ships an RGB radiation.png, so this is a note
+                # about consistency rather than a defect.
+                problems.append(Problem(INFO, "image-mode",
+                                        f"{name} is {im.mode}; the pregens use RGBA."))
 
     # --- biome palette ---
     bp = os.path.join(world_dir, "biomes.png")
@@ -216,12 +252,18 @@ def check_world(world_dir, deep=True):
             expected = 4 * size - 4
             if red == 0:
                 problems.append(Problem(WARN, "radiation-empty",
-                                        "radiation.png has no radiation border."))
-            elif red > expected * 4:
-                problems.append(Problem(
-                    WARN, "radiation-thick",
-                    f"radiation.png marks {red:,} pixels; a 1px border is {expected:,}. "
-                    f"A thick border irradiates playable land."))
+                                        "radiation.png has no radiation border, so "
+                                        "nothing stops players walking off the map."))
+            else:
+                pct = 100.0 * red / (size * size)
+                if pct > 5.0:
+                    # Not a defect: the reference community world deliberately
+                    # irradiates 11.6% of its area to bound the playable region.
+                    problems.append(Problem(
+                        INFO, "radiation-thick",
+                        f"radiation.png irradiates {pct:.1f}% of the map "
+                        f"({red:,} pixels; a 1px frame would be {expected:,}). "
+                        f"Intentional on some maps, accidental on others."))
         except Exception as e:
             problems.append(Problem(WARN, "radiation-unreadable", str(e)))
 
