@@ -1,7 +1,7 @@
 PREFIX ?= /usr/local
 APPDIR := $(CURDIR)
 
-.PHONY: install uninstall test
+.PHONY: install uninstall test doctor
 
 install:
 	@echo "Installing Hydrogen2026 from $(APPDIR) to $(PREFIX)/bin..."
@@ -23,3 +23,7 @@ uninstall:
 
 test:
 	@python3 test_regressions.py
+
+# Check every generated world for problems that would stop it loading.
+doctor:
+	@python3 worldcheck.py $(WORLD)

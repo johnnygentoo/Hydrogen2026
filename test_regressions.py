@@ -17,9 +17,11 @@ from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import boilerplate
+import diagnostics
 import map_generator as mg
 import poi_packer
 import poi_parser
+import worldcheck
 
 Image.MAX_IMAGE_PIXELS = None
 DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "poi_db.json")
@@ -252,6 +254,91 @@ def t_world_files(tmp):
     missing = required - set(os.listdir(tmp))
     assert not missing, f"missing world files: {sorted(missing)}"
     assert os.path.getsize(os.path.join(tmp, "dtm.raw")) == SIZE * SIZE * 2
+
+
+@test("worldcheck flags an incomplete world and names what is missing")
+def t_worldcheck_incomplete(tmp):
+    # Reproduces the failcity case: a bake that died after the splat stage.
+    for f in ("biomes.png", "dtm.raw", "splat1.png", "splat2.png",
+              "splat3.png", "splat4.png"):
+        open(os.path.join(tmp, f), "wb").write(b"\0" * 8)
+    problems = worldcheck.check_world(tmp)
+    codes = {p.code for p in problems}
+    assert "incomplete" in codes, "an unfinished world must be reported as such"
+    missing = {p.message.split()[0] for p in problems if p.code == "missing-file"}
+    for f in ("map_info.xml", "prefabs.xml", "spawnpoints.xml",
+              "radiation.png", "water_info.xml", "checksums.txt"):
+        assert f in missing, f"{f} should be reported missing"
+
+
+@test("worldcheck rejects a non-vanilla biome colour")
+def t_worldcheck_palette(tmp):
+    # The pre-fix palette: CSS orange, moccasin and a blue 'water biome'.
+    a = np.zeros((64, 64, 3), dtype=np.uint8)
+    a[:20] = (255, 165, 0)
+    a[20:40] = (255, 228, 181)
+    a[40:] = (0, 0, 255)
+    Image.fromarray(a).save(os.path.join(tmp, "biomes.png"))
+    problems = worldcheck.check_world(tmp)
+    bad = [p for p in problems if p.code == "biome-unknown-colour"]
+    assert len(bad) == 3, f"expected 3 invalid colours, got {len(bad)}"
+
+
+@test("worldcheck passes a freshly generated world")
+def t_worldcheck_clean(tmp):
+    _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=2)
+    bp = mg.generate_biomes(tmp, size=SIZE, height_array=h, water_mode=2)
+    mg.generate_splatmaps(tmp, size=SIZE, height_array=h)
+    rgb = np.array(Image.open(bp).convert("RGB"))
+    poi_packer.pack_cities(tmp, map_size=SIZE, poi_db_path=DB, style_preset=3,
+                           seed=9, target_pois=100)
+    boilerplate.bake_boilerplate(tmp, "T", size=SIZE, height_array=h,
+                                 biome_array=rgb)
+    problems = worldcheck.check_world(tmp)
+    errors = [p for p in problems if p.severity == worldcheck.ERROR]
+    assert not errors, f"clean world reported errors: {[str(e) for e in errors]}"
+
+
+@test("a failed stage attaches its name and context to the exception")
+def t_stage_context(tmp):
+    diagnostics.reset_stages()
+    try:
+        with diagnostics.stage("demo-stage", size=4096, preset=3):
+            raise ValueError("boom")
+    except ValueError as exc:
+        assert exc.hydrogen_stage == "demo-stage"
+        assert exc.hydrogen_context == {"size": 4096, "preset": 3}
+    else:
+        raise AssertionError("stage swallowed the exception")
+    hist = diagnostics.stage_history()
+    assert hist and hist[-1][2] == "FAILED"
+
+
+@test("a diagnostic report names the failing stage and the environment")
+def t_report(tmp):
+    diagnostics.reset_stages()
+    try:
+        with diagnostics.stage("pack-cities", size=8192):
+            raise RuntimeError("synthetic failure")
+    except RuntimeError as exc:
+        dest = os.path.join(tmp, "report.txt")
+        path = diagnostics.write_report(exc=exc, dest=dest)
+        assert path == dest and os.path.isfile(dest)
+        text = open(dest, encoding="utf-8").read()
+        for needle in ("pack-cities", "synthetic failure", "-- environment --",
+                       "-- stages --", "-- traceback --"):
+            assert needle in text, f"report is missing {needle!r}"
+
+
+@test("dtm_preview.png is never written into the world folder")
+def t_preview_not_in_world(tmp):
+    world = os.path.join(tmp, "world")
+    cache = os.path.join(tmp, "cache")
+    os.makedirs(world)
+    mg.generate_heightmap(world, size=256, preview_dir=cache)
+    assert not os.path.exists(os.path.join(world, "dtm_preview.png")), \
+        "the UI preview does not belong in a world folder"
+    assert os.path.exists(os.path.join(cache, "dtm_preview.png"))
 
 
 def main():

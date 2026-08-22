@@ -117,10 +117,14 @@ def write_checksums(world_dir):
     biomes.png, map_info.xml and spawnpoints.xml exactly.
     """
     out_path = os.path.join(world_dir, "checksums.txt")
+    # Skip checksums.txt itself, the UI preview, and any dotfile -- notably the
+    # .hydrogen-incomplete marker, which is deleted moments later and would
+    # otherwise leave checksums.txt referencing a file that no longer exists.
     names = sorted(
         f for f in os.listdir(world_dir)
         if os.path.isfile(os.path.join(world_dir, f))
         and f not in ("checksums.txt", "dtm_preview.png")
+        and not f.startswith(".")
     )
     lines = []
     for name in names:

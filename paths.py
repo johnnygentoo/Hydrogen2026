@@ -151,6 +151,28 @@ def user_data_dir():
     return os.path.expanduser("~/.local/share/7DaysToDie")
 
 
+def log_dir():
+    """Platform-appropriate location for diagnostic logs and crash reports."""
+    if IS_WINDOWS:
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local")
+        return os.path.join(base, "Hydrogen2026", "logs")
+    if IS_MAC:
+        return os.path.expanduser("~/Library/Logs/Hydrogen2026")
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(base, "Hydrogen2026", "logs")
+
+
+def cache_dir():
+    """Scratch space for things that must NOT live in a world folder."""
+    if IS_WINDOWS:
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local")
+        return os.path.join(base, "Hydrogen2026", "cache")
+    if IS_MAC:
+        return os.path.expanduser("~/Library/Caches/Hydrogen2026")
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(base, "Hydrogen2026")
+
+
 def generated_worlds_dir():
     return os.path.join(user_data_dir(), "GeneratedWorlds")
 
@@ -210,6 +232,7 @@ def describe_environment():
         "platform": sys.platform,
         "game_dir": game,
         "worlds_dir": generated_worlds_dir(),
+        "log_dir": log_dir(),
         "worlds_dir_exists": os.path.isdir(generated_worlds_dir()),
         "mods": mod_prefab_dirs(game),
         "existing_worlds": existing_world_names(),

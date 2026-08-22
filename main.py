@@ -11,6 +11,7 @@ from PIL import Image
 
 # Import backend modules
 import core
+import diagnostics
 import map_generator
 import poi_packer
 import boilerplate
@@ -260,81 +261,81 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         active_mod_paths = [path for path, check in self.mod_checkboxes.items()
                             if check.get_active()]
 
-        def progress(msg):
-            GLib.idle_add(self.status_label.set_label, msg)
+        settings = core.BakeSettings(
+            world_name=world_name, size=world_size, elevation=elev_mode,
+            water=water_mode, preset=style_idx, cities=city_mode,
+            towns=town_mode, biomes=weights, mod_paths=active_mod_paths,
+            output_dir=target_dir)
+
+        problems = core.validate(settings)
+        if problems:
+            self.status_label.set_label(problems[0])
+            button.set_sensitive(True)
+            return
+
+        def progress(i, total, msg):
+            GLib.idle_add(self.status_label.set_label,
+                          f"Step {i + 1} of {total}: {msg}")
 
         def bake():
-            # Every step below used to run with no exception handling at all, in
-            # a daemon thread. Any failure killed the thread silently: the button
-            # stayed greyed out and the status label sat on "Generating..."
-            # forever with no error anywhere in the UI.
+            # The pipeline lives in core.bake(), shared with the Qt wizard, so
+            # both front ends get the same stage instrumentation, world
+            # validation and crash reporting rather than drifting apart.
+            #
+            # This thread previously had no exception handling at all: a failure
+            # killed it silently, leaving the button greyed out and the status
+            # label on "Generating..." forever.
             try:
-                os.makedirs(target_dir, exist_ok=True)
-
-                progress("Scanning POIs...")
-                poi_parser.build_poi_database(active_mod_paths, POI_DB_PATH)
-
-                progress("Baking heightmap...")
-                raw_path, dtm_png_path, height_array = map_generator.generate_heightmap(
-                    target_dir, size=world_size, water_mode=water_mode,
-                    elev_mode=elev_mode)
-
-                progress("Baking biomes...")
-                biome_path = map_generator.generate_biomes(
-                    target_dir, size=world_size, weights=weights,
-                    height_array=height_array, water_mode=water_mode)
-
-                progress("Baking splat maps...")
-                splat_path = map_generator.generate_splatmaps(
-                    target_dir, size=world_size, height_array=height_array)
-
-                # Water is terrain below the water level, not a biome colour.
-                biome_rgb = np.array(Image.open(biome_path).convert("RGB"))
-                water_mask = map_generator.water_mask_from_height(
-                    height_array, water_mode)
-
-                progress("Packing cities...")
-                poi_packer.pack_cities(
-                    target_dir, map_size=world_size, poi_db_path=POI_DB_PATH,
-                    style_preset=style_idx, water_mask=water_mask,
-                    city_density=city_mode, town_density=town_mode)
-
-                progress("Writing world files...")
-                boilerplate.bake_boilerplate(
-                    target_dir, world_name, size=world_size,
-                    height_array=height_array, biome_array=biome_rgb)
-
-                GLib.idle_add(self.on_generation_complete, biome_path,
-                              dtm_png_path, splat_path, button, target_dir)
+                result = core.bake(settings, on_progress=progress)
+                GLib.idle_add(self.on_generation_complete, result, button)
             except Exception as exc:
                 traceback.print_exc()
-                GLib.idle_add(self.on_generation_failed, exc, button)
+                report = diagnostics.write_report(
+                    exc=exc, settings=settings, world_dir=target_dir)
+                GLib.idle_add(self.on_generation_failed, exc, button, report)
 
         threading.Thread(target=bake, daemon=True).start()
 
-    def on_generation_complete(self, biome_path, dtm_path, splat_path, button, target_dir):
-        for pic, path in ((self.biome_pic, biome_path),
-                          (self.dtm_pic, dtm_path),
-                          (self.splat_pic, splat_path)):
+    def on_generation_complete(self, result, button):
+        for pic, path in ((self.biome_pic, result.biome_png),
+                          (self.dtm_pic, result.dtm_png),
+                          (self.splat_pic, result.splat_png)):
             if path and os.path.exists(path):
                 pic.set_filename(path)
                 pic._placeholder.set_visible(False)
 
-        self.status_label.set_label(f"Done. World written to {target_dir}")
+        msg = (f"Done. {result.poi_count:,} POIs in {result.elapsed:.0f}s "
+               f"-> {result.world_dir}")
+        if result.warnings:
+            msg += f"  ({len(result.warnings)} warning(s), see log)"
+        self.status_label.set_label(msg)
         button.set_sensitive(True)
         return False
 
-    def on_generation_failed(self, exc, button):
-        self.status_label.set_label(f"Failed: {type(exc).__name__}: {exc}")
+    def on_generation_failed(self, exc, button, report=None):
+        stage = getattr(exc, "hydrogen_stage", None)
+        where = f" during '{stage}'" if stage else ""
+        self.status_label.set_label(f"Failed{where}: {type(exc).__name__}: {exc}")
         button.set_sensitive(True)
+
+        detail = f"{type(exc).__name__}: {exc}"
+        if stage:
+            detail = f"Failed during '{stage}'.\n\n{detail}"
+        if isinstance(exc, core.WorldInvalid) and exc.problems:
+            detail += "\n\n" + "\n".join(f"- {p}" for p in exc.problems[:8])
+        if report:
+            detail += f"\n\nDiagnostic report:\n{report}"
+        else:
+            detail += "\n\nFull traceback was printed to the terminal."
 
         dialog = Gtk.AlertDialog()
         dialog.set_message("Map generation failed")
-        dialog.set_detail(f"{type(exc).__name__}: {exc}\n\n"
-                          f"Full traceback was printed to the terminal.")
+        dialog.set_detail(detail)
         dialog.show(self)
         return False
 
 if __name__ == '__main__':
+    diagnostics.setup_logging()
+    diagnostics.install_excepthooks()
     app = HydrogenApp()
     app.run(sys.argv)

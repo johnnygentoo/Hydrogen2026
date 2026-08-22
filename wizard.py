@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
 )
 
 import core
+import diagnostics
 import paths
 
 PREVIEW_PX = 320
@@ -50,7 +51,7 @@ class BakeWorker(QThread):
     progress = pyqtSignal(int, int, str)
     log = pyqtSignal(str)
     done = pyqtSignal(object)
-    failed = pyqtSignal(str, str)
+    failed = pyqtSignal(str, str, str)   # summary, detail, report path
 
     def __init__(self, settings):
         super().__init__()
@@ -85,9 +86,16 @@ class BakeWorker(QThread):
                 should_cancel=lambda: self._cancel)
             self.done.emit(result)
         except core.BakeCancelled:
-            self.failed.emit("Cancelled", "Generation was cancelled.")
+            self.failed.emit("Cancelled", "Generation was cancelled.", "")
         except Exception as exc:
-            self.failed.emit(f"{type(exc).__name__}: {exc}", traceback.format_exc())
+            stage = getattr(exc, "hydrogen_stage", None)
+            summary = f"{type(exc).__name__}: {exc}"
+            if stage:
+                summary = f"Failed during '{stage}'.\n\n{summary}"
+            report = diagnostics.write_report(
+                exc=exc, settings=self.settings,
+                world_dir=self.settings.resolved_output_dir()) or ""
+            self.failed.emit(summary, traceback.format_exc(), report)
         finally:
             sys.stdout = old_stdout
 
@@ -95,6 +103,19 @@ class BakeWorker(QThread):
 # ---------------------------------------------------------------------------
 # Shared widgets
 # ---------------------------------------------------------------------------
+
+def _reveal(path):
+    """Opens a folder in the system file manager."""
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(path)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+    except Exception:
+        pass
+
 
 def hint(text):
     label = QLabel(text)
@@ -543,11 +564,27 @@ class GeneratePage(QWizardPage):
         self.wizard().button(QWizard.WizardButton.BackButton).setEnabled(True)
         self.completeChanged.emit()
 
-    def _failed(self, short, detail):
+    def _failed(self, short, detail, report):
         self.stage.setText("Generation failed.")
         self.wizard().button(QWizard.WizardButton.BackButton).setEnabled(True)
         self.log.appendPlainText("\n" + detail)
-        QMessageBox.critical(self, "Generation failed", short)
+
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Critical)
+        box.setWindowTitle("Generation failed")
+        box.setText(short)
+        if report:
+            box.setInformativeText(
+                "A diagnostic report explaining exactly what happened was saved. "
+                "Send it along if you are reporting this.")
+            box.setDetailedText(open(report, encoding="utf-8", errors="replace").read())
+            show = box.addButton("Show report", QMessageBox.ButtonRole.ActionRole)
+        else:
+            show = None
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.exec()
+        if show is not None and box.clickedButton() is show:
+            _reveal(os.path.dirname(report))
 
     def isComplete(self):
         return self._finished
@@ -578,6 +615,10 @@ class FinishPage(QWizardPage):
         self.open_btn = QPushButton("Open world folder")
         self.open_btn.clicked.connect(self._open)
         row.addWidget(self.open_btn)
+        self.log_btn = QPushButton("Open logs")
+        self.log_btn.setToolTip("Diagnostic logs and problem reports")
+        self.log_btn.clicked.connect(lambda: _reveal(paths.log_dir()))
+        row.addWidget(self.log_btn)
         row.addStretch(1)
         lay.addLayout(row)
         lay.addWidget(hint(
@@ -600,16 +641,7 @@ class FinishPage(QWizardPage):
         r = getattr(self.wizard(), "result_obj", None)
         if not r:
             return
-        d = r.world_dir
-        try:
-            if sys.platform.startswith("win"):
-                os.startfile(d)
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", d])
-            else:
-                subprocess.Popen(["xdg-open", d])
-        except Exception as exc:
-            QMessageBox.warning(self, "Could not open folder", str(exc))
+        _reveal(r.world_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -655,6 +687,9 @@ def main():
         sys.stdout = _NullStream()
     if sys.stderr is None:
         sys.stderr = _NullStream()
+
+    log_file = diagnostics.setup_logging()
+    diagnostics.install_excepthooks()
 
     app = QApplication(sys.argv)
     app.setApplicationName("Hydrogen 2026")

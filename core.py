@@ -5,8 +5,10 @@ Both front ends -- the GTK app on Linux and the Qt wizard -- are thin shells
 over BakeSettings and bake(). Keeping the pipeline out of the widget code is
 what lets a second UI exist without forking the logic.
 """
+import logging
 import os
 import random
+import shutil
 import time
 from dataclasses import dataclass, field, replace
 
@@ -14,10 +16,19 @@ import numpy as np
 from PIL import Image
 
 import boilerplate
+import diagnostics
 import map_generator
 import paths
 import poi_packer
 import poi_parser
+import worldcheck
+
+log = diagnostics.get_logger("core")
+
+# Dropped into a world folder while a bake is in flight and removed on success,
+# so an interrupted or crashed run leaves an unmistakable marker instead of a
+# folder that merely looks finished.
+INCOMPLETE_MARKER = ".hydrogen-incomplete"
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -84,6 +95,28 @@ class BakeResult:
 
 class BakeCancelled(Exception):
     pass
+
+
+class WorldInvalid(RuntimeError):
+    """Raised when a bake completes but the output would not load."""
+
+    def __init__(self, message, problems=None):
+        super().__init__(message)
+        self.problems = problems or []
+
+
+def _require_disk_space(settings, warnings):
+    """A 16384 world is well over half a gigabyte; warn before, not after."""
+    need = settings.estimated_disk_mb()
+    try:
+        free = shutil.disk_usage(paths.generated_worlds_dir()).free / 1048576
+    except OSError:
+        return
+    if free < need * 1.2:
+        warnings.append(
+            f"Only {free / 1024:.1f} GB free where worlds are written, and this "
+            f"map needs about {need / 1024:.1f} GB.")
+        log.warning("low disk: %.0f MB free, need ~%.0f MB", free, need)
 
 
 def validate(settings):
@@ -166,7 +199,8 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
         os.path.dirname(os.path.abspath(__file__)), "poi_db.json")
 
     steps = ["Scanning POIs", "Baking heightmap", "Baking biomes",
-             "Baking splat maps", "Packing cities", "Writing world files"]
+             "Baking splat maps", "Packing cities", "Writing world files",
+             "Checking the world"]
     total = len(steps)
 
     def step(i):
@@ -175,48 +209,88 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
         if on_progress:
             on_progress(i, total, steps[i])
 
+    diagnostics.reset_stages()
+    log.info("bake start: %s %dx%d preset=%d water=%d elev=%d cities=%d towns=%d",
+             settings.world_name, settings.size, settings.size, settings.preset,
+             settings.water, settings.elevation, settings.cities, settings.towns)
+
     os.makedirs(target, exist_ok=True)
+    marker = os.path.join(target, INCOMPLETE_MARKER)
+    try:
+        with open(marker, "w") as f:
+            f.write(f"Bake in progress since {time.strftime('%Y-%m-%d %H:%M:%S')}.\n"
+                    f"If this file is still here, the run did not finish and the\n"
+                    f"world is not loadable.\n")
+    except OSError:
+        pass
+
+    _require_disk_space(settings, warnings)
 
     step(0)
-    pois = poi_parser.build_poi_database(settings.mod_paths, poi_db_path)
-    if not pois:
-        raise RuntimeError(
-            "No usable POIs were found in the selected folders. Check that the "
-            "game install path is correct and that mods contain a Prefabs folder.")
+    with diagnostics.stage("scan-pois", sources=len(settings.mod_paths)):
+        pois = poi_parser.build_poi_database(settings.mod_paths, poi_db_path)
+        if not pois:
+            raise RuntimeError(
+                "No usable POIs were found in the selected folders. Check that "
+                "the game install path is correct and that mods contain a "
+                "Prefabs folder.")
 
     step(1)
-    _, dtm_png, height = map_generator.generate_heightmap(
-        target, size=settings.size, water_mode=settings.water,
-        elev_mode=settings.elevation)
+    with diagnostics.stage("heightmap", size=settings.size, elev=settings.elevation):
+        _, dtm_png, height = map_generator.generate_heightmap(
+            target, size=settings.size, water_mode=settings.water,
+            elev_mode=settings.elevation, preview_dir=paths.cache_dir())
 
     step(2)
-    biome_png = map_generator.generate_biomes(
-        target, size=settings.size, weights=dict(settings.biomes),
-        height_array=height, water_mode=settings.water)
+    with diagnostics.stage("biomes", size=settings.size):
+        biome_png = map_generator.generate_biomes(
+            target, size=settings.size, weights=dict(settings.biomes),
+            height_array=height, water_mode=settings.water)
 
     step(3)
-    splat_png = map_generator.generate_splatmaps(
-        target, size=settings.size, height_array=height)
+    with diagnostics.stage("splats", size=settings.size):
+        splat_png = map_generator.generate_splatmaps(
+            target, size=settings.size, height_array=height)
 
-    biome_rgb = np.array(Image.open(biome_png).convert("RGB"))
-    # Water is terrain, not a biome colour, so derive the mask from the heightmap.
-    water = map_generator.water_mask_from_height(height, settings.water)
+    with diagnostics.stage("water-mask", size=settings.size):
+        biome_rgb = np.array(Image.open(biome_png).convert("RGB"))
+        # Water is terrain, not a biome colour: derive the mask from the height.
+        water = map_generator.water_mask_from_height(height, settings.water)
 
     step(4)
-    prefabs = poi_packer.pack_cities(
-        target, map_size=settings.size, poi_db_path=poi_db_path,
-        style_preset=settings.preset, target_pois=resolve_target(settings),
-        water_mask=water, seed=settings.seed,
-        city_density=settings.cities, town_density=settings.towns)
-
-    placed = 0
-    with open(prefabs) as f:
-        placed = sum(1 for line in f if "<decoration" in line)
+    with diagnostics.stage("pack-cities", size=settings.size,
+                           preset=settings.preset, pois=len(pois)):
+        prefabs = poi_packer.pack_cities(
+            target, map_size=settings.size, poi_db_path=poi_db_path,
+            style_preset=settings.preset, target_pois=resolve_target(settings),
+            water_mask=water, seed=settings.seed,
+            city_density=settings.cities, town_density=settings.towns)
+        with open(prefabs) as f:
+            placed = sum(1 for line in f if "<decoration" in line)
 
     step(5)
-    boilerplate.bake_boilerplate(
-        target, settings.world_name, size=settings.size,
-        height_array=height, biome_array=biome_rgb)
+    with diagnostics.stage("world-files", size=settings.size):
+        boilerplate.bake_boilerplate(
+            target, settings.world_name, size=settings.size,
+            height_array=height, biome_array=biome_rgb)
+
+    step(6)
+    with diagnostics.stage("verify", world=target):
+        try:
+            os.remove(marker)
+        except OSError:
+            pass
+        problems = worldcheck.check_world(target)
+        errors = [p for p in problems if p.severity == worldcheck.ERROR]
+        for p in problems:
+            log.log(logging.ERROR if p.severity == worldcheck.ERROR
+                    else logging.WARNING, "worldcheck %s", p)
+        if errors:
+            raise WorldInvalid(
+                "The world was generated but failed validation:\n  "
+                + "\n  ".join(str(p) for p in errors), problems)
+        warnings.extend(str(p) for p in problems
+                        if p.severity == worldcheck.WARN)
 
     capacity = estimate_poi_capacity(settings)
     if placed < min(resolve_target(settings), capacity) * 0.7:

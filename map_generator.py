@@ -152,7 +152,7 @@ def water_mask_from_height(height_array, water_mode, basin_blocks=None):
 
 
 def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2,
-                       detail_size=None):
+                       detail_size=None, preview_dir=None):
     """
     Generates the 16-bit dtm.raw heightmap. If water_mode == 3, carves river
     trenches into the low-resolution grid before upscaling, so the bicubic pass
@@ -161,7 +161,13 @@ def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2,
     start = time.time()
     os.makedirs(world_dir, exist_ok=True)
     out_path = os.path.join(world_dir, "dtm.raw")
-    png_path = os.path.join(world_dir, "dtm_preview.png")
+    # The preview is a UI artefact, not a world file. Writing it into the world
+    # folder left a 68 MB dtm_preview.png sitting among the real files, which
+    # the game does not expect and which no shipped world contains.
+    if preview_dir is None:
+        preview_dir = world_dir
+    os.makedirs(preview_dir, exist_ok=True)
+    png_path = os.path.join(preview_dir, "dtm_preview.png")
 
     floor, ceiling, divisor = ELEVATION_BANDS.get(elev_mode, ELEVATION_BANDS[2])
     print(f"[Hydrogen2026] Baking {size}x{size} dtm.raw "
