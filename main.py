@@ -4,12 +4,22 @@ from gi.repository import Gtk, GLib, Gio, Gdk
 import sys
 import os
 import threading
+import traceback
+
+import numpy as np
+from PIL import Image
 
 # Import backend modules
 import map_generator
 import poi_packer
 import boilerplate
 import poi_parser
+
+# Resolve everything against the script's own directory. The Makefile wrapper
+# cd's here before running, but the module also has to work when launched from
+# anywhere else -- poi_db.json was read and written as a bare relative path.
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+POI_DB_PATH = os.path.join(APP_DIR, "poi_db.json")
 
 class HydrogenApp(Gtk.Application):
     def __init__(self):
@@ -18,11 +28,18 @@ class HydrogenApp(Gtk.Application):
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
-        css_provider = Gtk.CssProvider()
-        css_provider.load_from_path(os.path.join(os.path.dirname(__file__), "style.css"))
-        Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(), css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-        )
+        css_path = os.path.join(APP_DIR, "style.css")
+        if os.path.exists(css_path):
+            css_provider = Gtk.CssProvider()
+            css_provider.load_from_path(css_path)
+            display = Gdk.Display.get_default()
+            if display is not None:
+                # Deprecated since GTK 4.10 but still the only binding PyGObject
+                # exposes: Gtk.style_context_add_provider_for_display is absent
+                # on GTK 4.20.4 / PyGObject here, so the class method stays.
+                Gtk.StyleContext.add_provider_for_display(
+                    display, css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                )
 
     def do_activate(self):
         win = self.props.active_window
@@ -217,64 +234,108 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         return pic
 
     def on_generate_clicked(self, button):
-        world_name = self.world_name_entry.get_text()
-        target_dir = os.path.expanduser(f"~/.local/share/7DaysToDie/GeneratedWorlds/{world_name}")
-        self.status_label.set_label(f"Generating arrays for {world_name}...")
+        world_name = self.world_name_entry.get_text().strip()
+        if not world_name:
+            self.status_label.set_label("Enter a world name first.")
+            return
+
+        target_dir = os.path.expanduser(
+            f"~/.local/share/7DaysToDie/GeneratedWorlds/{world_name}")
+        self.status_label.set_label(f"Generating {world_name}...")
         button.set_sensitive(False)
-        
+
         sizes = [4096, 8192, 10240, 16384]
         world_size = sizes[self.size_combo.get_selected()]
         water_mode = self.water_combo.get_selected()
         style_idx = self.preset_combo.get_selected()
         elev_mode = self.elev_combo.get_selected()
         city_mode = self.cities_combo.get_selected()
-        
+        town_mode = self.towns_combo.get_selected()
+
         weights = {
             "forest": self.forest_combo.get_selected(),
             "wasteland": self.wasteland_combo.get_selected(),
             "desert": self.desert_combo.get_selected(),
             "snow": self.snow_combo.get_selected()
         }
-        
-        # Collect chosen mod paths
-        active_mod_paths = [path for path, check in self.mod_checkboxes.items() if check.get_active()]
-        
+
+        active_mod_paths = [path for path, check in self.mod_checkboxes.items()
+                            if check.get_active()]
+
+        def progress(msg):
+            GLib.idle_add(self.status_label.set_label, msg)
+
         def bake():
-            # 0. Re-parse POI DB with selected mods
-            poi_parser.build_poi_database(active_mod_paths, "poi_db.json")
-            
-            # 1. Heightmap 
-            raw_path, dtm_png_path, height_array = map_generator.generate_heightmap(target_dir, size=world_size, water_mode=water_mode)
-            
-            # 2. Biomes
-            biome_path = map_generator.generate_biomes(target_dir, size=world_size, weights=weights, height_array=height_array, water_mode=water_mode)
-            
-            # 3. Splat Maps
-            splat_path = map_generator.generate_splatmaps(target_dir, size=world_size, height_array=height_array)
-            
-            # 4. City Packer (Passing the Preset Style to influence generation architecture)
-            prefabs_path = poi_packer.pack_cities(target_dir, map_size=world_size, poi_db_path="poi_db.json", style_preset=style_idx)
-            
-            # 5. Boilerplate
-            boilerplate.bake_boilerplate(target_dir, world_name, size=world_size)
-            
-            GLib.idle_add(self.on_generation_complete, biome_path, dtm_png_path, splat_path, button)
-            
+            # Every step below used to run with no exception handling at all, in
+            # a daemon thread. Any failure killed the thread silently: the button
+            # stayed greyed out and the status label sat on "Generating..."
+            # forever with no error anywhere in the UI.
+            try:
+                os.makedirs(target_dir, exist_ok=True)
+
+                progress("Scanning POIs...")
+                poi_parser.build_poi_database(active_mod_paths, POI_DB_PATH)
+
+                progress("Baking heightmap...")
+                raw_path, dtm_png_path, height_array = map_generator.generate_heightmap(
+                    target_dir, size=world_size, water_mode=water_mode,
+                    elev_mode=elev_mode)
+
+                progress("Baking biomes...")
+                biome_path = map_generator.generate_biomes(
+                    target_dir, size=world_size, weights=weights,
+                    height_array=height_array, water_mode=water_mode)
+
+                progress("Baking splat maps...")
+                splat_path = map_generator.generate_splatmaps(
+                    target_dir, size=world_size, height_array=height_array)
+
+                # Keep POIs out of the water the biome pass just flooded.
+                biome_rgb = np.array(Image.open(biome_path).convert("RGB"))
+                water = np.array(map_generator.BIOME_COLORS["water"], dtype=np.uint8)
+                water_mask = np.all(biome_rgb == water, axis=-1)
+
+                progress("Packing cities...")
+                poi_packer.pack_cities(
+                    target_dir, map_size=world_size, poi_db_path=POI_DB_PATH,
+                    style_preset=style_idx, water_mask=water_mask,
+                    city_density=city_mode, town_density=town_mode)
+
+                progress("Writing world files...")
+                boilerplate.bake_boilerplate(
+                    target_dir, world_name, size=world_size,
+                    height_array=height_array, biome_array=biome_rgb)
+
+                GLib.idle_add(self.on_generation_complete, biome_path,
+                              dtm_png_path, splat_path, button, target_dir)
+            except Exception as exc:
+                traceback.print_exc()
+                GLib.idle_add(self.on_generation_failed, exc, button)
+
         threading.Thread(target=bake, daemon=True).start()
 
-    def on_generation_complete(self, biome_path, dtm_path, splat_path, button):
-        # Load the images and hide placeholders
-        self.biome_pic.set_filename(biome_path)
-        self.biome_pic._placeholder.set_visible(False)
-        
-        self.dtm_pic.set_filename(dtm_path)
-        self.dtm_pic._placeholder.set_visible(False)
-        
-        self.splat_pic.set_filename(splat_path)
-        self.splat_pic._placeholder.set_visible(False)
-        
-        self.status_label.set_label(f"Done! Generated all core assets to disk.")
+    def on_generation_complete(self, biome_path, dtm_path, splat_path, button, target_dir):
+        for pic, path in ((self.biome_pic, biome_path),
+                          (self.dtm_pic, dtm_path),
+                          (self.splat_pic, splat_path)):
+            if path and os.path.exists(path):
+                pic.set_filename(path)
+                pic._placeholder.set_visible(False)
+
+        self.status_label.set_label(f"Done. World written to {target_dir}")
         button.set_sensitive(True)
+        return False
+
+    def on_generation_failed(self, exc, button):
+        self.status_label.set_label(f"Failed: {type(exc).__name__}: {exc}")
+        button.set_sensitive(True)
+
+        dialog = Gtk.AlertDialog()
+        dialog.set_message("Map generation failed")
+        dialog.set_detail(f"{type(exc).__name__}: {exc}\n\n"
+                          f"Full traceback was printed to the terminal.")
+        dialog.show(self)
+        return False
 
 if __name__ == '__main__':
     app = HydrogenApp()

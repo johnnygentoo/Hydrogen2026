@@ -228,7 +228,10 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
     def blocked_by_water(x, z, fx, fz):
         if water_mask is None:
             return False
-        gx, gz = x + half, z + half
+        # Lot coordinates are floats (perpendicular offsets are trigonometric);
+        # numpy slices demand ints.
+        gx, gz = int(x) + half, int(z) + half
+        fx, fz = int(fx), int(fz)
         if gx < 0 or gz < 0 or gx + fx > map_size or gz + fz > map_size:
             return True
         return bool(water_mask[gz:gz + fz, gx:gx + fx].any())

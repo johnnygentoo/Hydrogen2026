@@ -85,7 +85,20 @@ def generate_biomes(world_dir, size=8192, weights=None, height_array=None, water
     return out_path
 
 
-def generate_heightmap(world_dir, size=8192, water_mode=0):
+# Landscape/Elevation dropdown -> (floor, ceiling) in dtm units, and the noise
+# grid divisor. 256 units per block, so (5000, 45000) spans about 156 blocks.
+# The dropdown was read in main.py and discarded; every setting produced the
+# same terrain.
+ELEVATION_BANDS = {
+    0: (18000, 22000, 32),    # Flat
+    1: (14000, 30000, 48),    # Smooth Hills
+    2: (5000, 45000, 64),     # Default
+    3: (3000, 56000, 96),     # Mountainous
+    4: (1500, 64000, 128),    # Extreme
+}
+
+
+def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2):
     """
     Generates the 16-bit dtm.raw heightmap. If water_mode == 3, carves river
     trenches into the low-resolution grid before upscaling, so the bicubic pass
@@ -96,10 +109,12 @@ def generate_heightmap(world_dir, size=8192, water_mode=0):
     out_path = os.path.join(world_dir, "dtm.raw")
     png_path = os.path.join(world_dir, "dtm_preview.png")
 
-    print(f"[Hydrogen2026] Baking {size}x{size} dtm.raw...")
+    floor, ceiling, divisor = ELEVATION_BANDS.get(elev_mode, ELEVATION_BANDS[2])
+    print(f"[Hydrogen2026] Baking {size}x{size} dtm.raw "
+          f"(elevation {floor}-{ceiling}, ~{(ceiling - floor) / 256:.0f} blocks)...")
 
-    grid_size = max(4, size // 64)
-    raw_noise = np.random.uniform(5000, 45000, (grid_size, grid_size)).astype(np.float32)
+    grid_size = max(4, size // divisor)
+    raw_noise = np.random.uniform(floor, ceiling, (grid_size, grid_size)).astype(np.float32)
 
     if water_mode == 3:
         print("[Hydrogen2026] Carving river trenches into heightmap...")
@@ -113,7 +128,7 @@ def generate_heightmap(world_dir, size=8192, water_mode=0):
                 ix = int(sx) + np.random.randint(-2, 3)
                 iy = int(sy) + np.random.randint(-2, 3)
                 if 0 <= ix < grid_size and 0 <= iy < grid_size:
-                    raw_noise[iy, ix] = 2000.0
+                    raw_noise[iy, ix] = max(DTM_MIN, floor - 3000)
 
     smooth_img = Image.fromarray(raw_noise, mode="F").resize(
         (size, size), Image.Resampling.BICUBIC
@@ -210,7 +225,7 @@ def generate_splatmaps(world_dir, size, height_array):
 if __name__ == "__main__":
     import tempfile
     d = tempfile.mkdtemp(prefix="hydrogen_")
-    _, _, h = generate_heightmap(d, 1024, water_mode=3)
+    _, _, h = generate_heightmap(d, 1024, water_mode=3, elev_mode=3)
     generate_biomes(d, 1024, height_array=h, water_mode=3)
     generate_splatmaps(d, 1024, h)
     print("Test output:", d)
