@@ -80,6 +80,58 @@ def t_splats(tmp):
     assert cov < 0.10, f"splat3 covers {cov:.1%}; shipped worlds are ~2%"
 
 
+@test("biomes.png uses only the five vanilla colour keys, and no blue")
+def t_biome_palette(tmp):
+    # Sampled from Pregen06k01, Pregen08k01 and Navezgane: exactly these five
+    # values appear, and not one blue pixel. Water is not a biome.
+    vanilla = {(0, 64, 0), (186, 0, 255), (255, 228, 119),
+               (255, 255, 255), (255, 168, 0)}
+    assert set(map(tuple, mg.BIOME_COLORS.values())) <= vanilla, \
+        f"BIOME_COLORS has non-vanilla values: {mg.BIOME_COLORS}"
+    assert "water" not in mg.BIOME_COLORS, "water is not a biome key"
+    for wm in (0, 2, 3):
+        _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=wm)
+        bp = mg.generate_biomes(tmp, size=SIZE, height_array=h, water_mode=wm)
+        a = np.array(Image.open(bp).convert("RGB"))
+        used = {tuple(int(v) for v in c) for c in np.unique(a.reshape(-1, 3), axis=0)}
+        assert used <= vanilla, f"water_mode {wm} produced {used - vanilla}"
+
+
+@test("biomes are continent-scale, not confetti")
+def t_biome_scale(tmp):
+    # Vanilla averages 5-7 colour transitions per row sampled at 320px. The
+    # original 128-block noise cell measured 232.
+    _, _, h = mg.generate_heightmap(tmp, size=2048, water_mode=3)
+    bp = mg.generate_biomes(tmp, size=2048, height_array=h, water_mode=3)
+    a = np.array(Image.open(bp).convert("RGB").resize((320, 320), Image.Resampling.BOX))
+    tr = float(np.mean([(r[:-1] != r[1:]).any(axis=-1).sum() for r in a]))
+    assert tr < 40, f"{tr:.0f} transitions/row; vanilla is 5-7"
+
+
+@test("water mask comes from terrain, and marks basins not single pixels")
+def t_water_mask(tmp):
+    _, _, h = mg.generate_heightmap(tmp, size=1024, water_mode=3)
+    dry = mg.water_mask_from_height(h, 0)
+    wet = mg.water_mask_from_height(h, 3)
+    assert not dry.any(), "water_mode 0 must produce no water"
+    assert wet.shape == h.shape
+    if wet.any():
+        # A basin mask should be far smoother than a raw per-pixel threshold.
+        norm = (h.astype(np.float32) - h.min()) / float(h.max() - h.min())
+        raw = norm < 0.25
+        def edges(m):
+            return int((m[:, :-1] != m[:, 1:]).sum())
+        assert edges(wet) < edges(raw), \
+            f"basin mask ({edges(wet)}) is not smoother than raw ({edges(raw)})"
+
+
+@test("Pillow decompression-bomb guard is lifted for our own large maps")
+def t_bomb_guard(tmp):
+    # A 16384 world is 268 megapixels; Pillow refuses to open above ~179M.
+    assert Image.MAX_IMAGE_PIXELS is None, \
+        "reading back a 16384 biomes.png will raise DecompressionBombError"
+
+
 @test("radiation border is exactly 1px, matching shipped worlds")
 def t_radiation(tmp):
     boilerplate.generate_radiation(tmp, SIZE)
@@ -168,9 +220,8 @@ def t_no_overlap(tmp):
 @test("water mask keeps POIs out of lakes")
 def t_water(tmp):
     _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=3)
-    bp = mg.generate_biomes(tmp, size=SIZE, height_array=h, water_mode=3)
-    rgb = np.array(Image.open(bp).convert("RGB"))
-    water = np.all(rgb == np.array(mg.BIOME_COLORS["water"], dtype=np.uint8), axis=-1)
+    # Water is terrain below the water level, not a biome colour.
+    water = mg.water_mask_from_height(h, 3)
     if not water.any():
         return
     db = {p["name"]: p for p in json.load(open(DB))}

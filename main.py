@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image
 
 # Import backend modules
+import core
 import map_generator
 import poi_packer
 import boilerplate
@@ -99,11 +100,13 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         biome_title.set_margin_top(12)
         left_box.append(biome_title)
         
-        biome_opts = ["None", "Sparse", "Normal", "Heavy", "All"]
-        self.forest_combo = self.add_dropdown(left_box, "Forest", biome_opts, 2)
-        self.wasteland_combo = self.add_dropdown(left_box, "Wasteland", biome_opts, 2)
-        self.desert_combo = self.add_dropdown(left_box, "Desert", biome_opts, 2)
-        self.snow_combo = self.add_dropdown(left_box, "Snow", biome_opts, 2)
+        # Driven by core.BIOME_KEYS so both front ends stay in step; burnt forest
+        # was missing entirely despite covering 13-20% of every shipped map.
+        biome_opts = list(core.BIOME_LABELS)
+        self.biome_combos = {}
+        for key in core.BIOME_KEYS:
+            self.biome_combos[key] = self.add_dropdown(
+                left_box, core.BIOME_DISPLAY[key], biome_opts, 2)
 
         # Mod POI Loader Section
         mod_title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
@@ -252,12 +255,7 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         city_mode = self.cities_combo.get_selected()
         town_mode = self.towns_combo.get_selected()
 
-        weights = {
-            "forest": self.forest_combo.get_selected(),
-            "wasteland": self.wasteland_combo.get_selected(),
-            "desert": self.desert_combo.get_selected(),
-            "snow": self.snow_combo.get_selected()
-        }
+        weights = {k: c.get_selected() for k, c in self.biome_combos.items()}
 
         active_mod_paths = [path for path, check in self.mod_checkboxes.items()
                             if check.get_active()]
@@ -290,10 +288,10 @@ class HydrogenWindow(Gtk.ApplicationWindow):
                 splat_path = map_generator.generate_splatmaps(
                     target_dir, size=world_size, height_array=height_array)
 
-                # Keep POIs out of the water the biome pass just flooded.
+                # Water is terrain below the water level, not a biome colour.
                 biome_rgb = np.array(Image.open(biome_path).convert("RGB"))
-                water = np.array(map_generator.BIOME_COLORS["water"], dtype=np.uint8)
-                water_mask = np.all(biome_rgb == water, axis=-1)
+                water_mask = map_generator.water_mask_from_height(
+                    height_array, water_mode)
 
                 progress("Packing cities...")
                 poi_packer.pack_cities(

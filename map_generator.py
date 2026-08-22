@@ -3,14 +3,32 @@ from PIL import Image
 import time
 import os
 
-# 7DTD reads biomes.png as RGB keys. Water is painted by flooding low elevation.
+# Pillow refuses to open images above ~179 megapixels as a decompression-bomb
+# guard. A 16384 world is 268 megapixels, so reading our own biomes.png back
+# raised DecompressionBombError mid-bake. The guard exists for untrusted input;
+# every image here is one we just wrote ourselves. Set at the lowest level so
+# every front end and test inherits it rather than each remembering to opt in.
+Image.MAX_IMAGE_PIXELS = None
+
+# 7DTD reads biomes.png as exact RGB keys. These five are the ONLY colours that
+# appear in the shipped Pregen06k/Pregen08k/Navezgane biome maps -- sampling all
+# three finds exactly five distinct values and not one blue pixel.
+#
+# Two of the previous values were wrong (desert was 255,228,181 and wasteland was
+# 255,165,0 -- the CSS "moccasin" and "orange", not the game's), and burnt forest
+# was missing entirely despite covering 13-20% of every shipped map.
 BIOME_COLORS = {
-    "snow": [255, 255, 255],
     "forest": [0, 64, 0],
-    "desert": [255, 228, 181],
-    "wasteland": [255, 165, 0],
-    "water": [0, 0, 255],
+    "burnt_forest": [186, 0, 255],
+    "desert": [255, 228, 119],
+    "snow": [255, 255, 255],
+    "wasteland": [255, 168, 0],
 }
+
+# Water is deliberately absent. It is not a biome: no shipped biomes.png contains
+# a blue pixel. Water comes from terrain sitting below the water level, so the
+# Water Bodies setting shapes the heightmap instead of painting the biome map.
+# Writing [0,0,255] here was writing a biome key the game does not define.
 
 # dtm.raw is unsigned 16-bit. Bicubic upscaling overshoots the source range at
 # sharp edges (river trenches especially), and a negative float cast to uint16
@@ -22,6 +40,17 @@ DTM_MAX = 65535
 # the opaque splat1 base, not a full repaint of the terrain.
 SPLAT3_PERCENTILE = 98.0
 
+# Blocks per biome noise cell. Biomes are supposed to be continent-scale: the
+# shipped Pregen06k/08k/Navezgane worlds average 5-7 colour transitions per row
+# when sampled at 320px. The old divisor of 128 gave a 64-cell grid on an 8192
+# map and measured 232 transitions -- confetti, not continents. 2048 blocks per
+# cell measures 10, which is the closest match while still scaling a little with
+# map size so a 16384 world is not just a bigger version of the same four blobs.
+BIOME_CELL_BLOCKS = 2048
+
+# Downsample factor for deciding where water sits. Larger = fewer, bigger lakes.
+WATER_BASIN_BLOCKS = 32
+
 
 def _percentile_thresholds(arr, pcts, max_samples=4_000_000):
     """np.percentile promotes to float64 over the whole array, which costs 2 GB
@@ -32,13 +61,19 @@ def _percentile_thresholds(arr, pcts, max_samples=4_000_000):
     return np.percentile(flat, pcts)
 
 
-def generate_biomes(world_dir, size=8192, weights=None, height_array=None, water_mode=0):
+def generate_biomes(world_dir, size=8192, weights=None, height_array=None, water_mode=0,
+                    detail_size=None):
     """
     Generates an organic, blobby biomes.png by upscaling low-resolution noise.
     If a height_array is provided, floods the lowest elevations with water.
+
+    detail_size decouples the noise grid from the output resolution so a small
+    preview shows the same blob scale as the full map. Rendering a 320px preview
+    with the grid derived from 320 gives a 2x2 grid -- two enormous blobs, which
+    tells the user nothing about what an 8192 map will look like.
     """
     if weights is None:
-        weights = {"snow": 2, "forest": 2, "desert": 2, "wasteland": 2}
+        weights = {k: 2 for k in BIOME_COLORS}
 
     start = time.time()
     os.makedirs(world_dir, exist_ok=True)
@@ -46,7 +81,7 @@ def generate_biomes(world_dir, size=8192, weights=None, height_array=None, water
 
     print(f"[Hydrogen2026] Baking {size}x{size} biomes.png (water mode {water_mode})...")
 
-    grid_size = max(2, size // 128)
+    grid_size = max(4, round((detail_size or size) / BIOME_CELL_BLOCKS))
     raw_noise = np.random.randint(0, 255, (grid_size, grid_size), dtype=np.uint8)
 
     smooth_img = Image.fromarray(raw_noise).resize((size, size), Image.Resampling.BICUBIC)
@@ -71,14 +106,8 @@ def generate_biomes(world_dir, size=8192, weights=None, height_array=None, water
         mask = (smooth_array > edges[i]) & (smooth_array <= edges[i + 1])
         color_map[mask] = BIOME_COLORS[biome]
 
-    # --- WATER FLOODING PASS ---
-    if height_array is not None and water_mode > 0:
-        h = height_array.astype(np.float32)
-        span = float(h.max() - h.min())
-        if span > 0:
-            norm_h = (h - h.min()) / span
-            threshold = {1: 0.05, 2: 0.15, 3: 0.25}.get(water_mode, 0.0)
-            color_map[norm_h < threshold] = BIOME_COLORS["water"]
+    # No water pass: see BIOME_COLORS. Water is terrain below the water level,
+    # not a biome colour.
 
     Image.fromarray(color_map).save(out_path)
     print(f"[Hydrogen2026] biomes.png baked in {time.time() - start:.2f}s.")
@@ -98,7 +127,32 @@ ELEVATION_BANDS = {
 }
 
 
-def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2):
+def water_mask_from_height(height_array, water_mode, basin_blocks=None):
+    """
+    Boolean [z, x] mask of terrain low enough to end up underwater.
+
+    Used to keep POIs off ground that will flood. Basins are area-averaged before
+    thresholding so a single low pixel is not treated as a lake: testing the raw
+    heightmap per-pixel marked thousands of one-block puddles.
+    """
+    if height_array is None or water_mode <= 0:
+        return np.zeros(np.shape(height_array) if height_array is not None else (0, 0),
+                        dtype=bool)
+    h = height_array.astype(np.float32)
+    span = float(h.max() - h.min())
+    if span <= 0:
+        return np.zeros(h.shape, dtype=bool)
+    norm = (h - h.min()) / span
+    threshold = {1: 0.05, 2: 0.15, 3: 0.25}.get(water_mode, 0.0)
+    size = h.shape[0]
+    small = max(8, size // (basin_blocks or WATER_BASIN_BLOCKS))
+    basin = Image.fromarray(norm, mode="F").resize((small, small), Image.Resampling.BOX)
+    basin = np.array(basin.resize((size, size), Image.Resampling.BICUBIC))
+    return basin < threshold
+
+
+def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2,
+                       detail_size=None):
     """
     Generates the 16-bit dtm.raw heightmap. If water_mode == 3, carves river
     trenches into the low-resolution grid before upscaling, so the bicubic pass
@@ -113,7 +167,7 @@ def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2):
     print(f"[Hydrogen2026] Baking {size}x{size} dtm.raw "
           f"(elevation {floor}-{ceiling}, ~{(ceiling - floor) / 256:.0f} blocks)...")
 
-    grid_size = max(4, size // divisor)
+    grid_size = max(4, (detail_size or size) // divisor)
     raw_noise = np.random.uniform(floor, ceiling, (grid_size, grid_size)).astype(np.float32)
 
     if water_mode == 3:

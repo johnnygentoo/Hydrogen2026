@@ -30,7 +30,9 @@ PRESET_LABELS = ["Standard Generation", "Morioh (Suburban Paradise)",
 CITY_LABELS = ["None", "Few", "Default", "Many", "Mega Cities"]
 TOWN_LABELS = ["None", "Few", "Default", "Many"]
 BIOME_LABELS = ["None", "Sparse", "Normal", "Heavy", "All"]
-BIOME_KEYS = ["forest", "wasteland", "desert", "snow"]
+BIOME_KEYS = ["forest", "burnt_forest", "desert", "snow", "wasteland"]
+BIOME_DISPLAY = {"forest": "Forest", "burnt_forest": "Burnt Forest",
+                 "desert": "Desert", "snow": "Snow", "wasteland": "Wasteland"}
 
 # Measured on a 4096 and an 8192 bake; used for the size estimates the wizard
 # shows so nobody starts a 16384 map without knowing what they signed up for.
@@ -48,7 +50,10 @@ class BakeSettings:
     towns: int = 2
     biomes: dict = field(default_factory=lambda: {k: 2 for k in BIOME_KEYS})
     mod_paths: list = field(default_factory=list)
-    target_pois: int = 1500
+    # None means "fill whatever the road network can hold". A constant 1500 was
+    # far below what a real map carries: the shipped Pregen08k01 has 5302
+    # decorations and Pregen06k01 has 3469.
+    target_pois: int = None
     seed: int = None
     output_dir: str = None
 
@@ -98,6 +103,15 @@ def validate(settings):
     return problems
 
 
+MAX_POIS = 25000
+
+
+def resolve_target(settings):
+    if settings.target_pois:
+        return settings.target_pois
+    return max(200, min(MAX_POIS, estimate_poi_capacity(settings)))
+
+
 def estimate_poi_capacity(settings):
     """
     How many POIs the chosen road network can physically hold.
@@ -123,10 +137,11 @@ def preview_biomes(settings, size=512):
     try:
         _, _, h = map_generator.generate_heightmap(
             scratch, size=size, water_mode=settings.water,
-            elev_mode=settings.elevation)
+            elev_mode=settings.elevation, detail_size=settings.size)
         bp = map_generator.generate_biomes(
             scratch, size=size, weights=dict(settings.biomes),
-            height_array=h, water_mode=settings.water)
+            height_array=h, water_mode=settings.water,
+            detail_size=settings.size)
         biome = np.array(Image.open(bp).convert("RGB"))
         return h, biome
     finally:
@@ -184,13 +199,13 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
         target, size=settings.size, height_array=height)
 
     biome_rgb = np.array(Image.open(biome_png).convert("RGB"))
-    water = np.all(biome_rgb == np.array(map_generator.BIOME_COLORS["water"],
-                                         dtype=np.uint8), axis=-1)
+    # Water is terrain, not a biome colour, so derive the mask from the heightmap.
+    water = map_generator.water_mask_from_height(height, settings.water)
 
     step(4)
     prefabs = poi_packer.pack_cities(
         target, map_size=settings.size, poi_db_path=poi_db_path,
-        style_preset=settings.preset, target_pois=settings.target_pois,
+        style_preset=settings.preset, target_pois=resolve_target(settings),
         water_mask=water, seed=settings.seed,
         city_density=settings.cities, town_density=settings.towns)
 
@@ -204,7 +219,7 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
         height_array=height, biome_array=biome_rgb)
 
     capacity = estimate_poi_capacity(settings)
-    if placed < min(settings.target_pois, capacity) * 0.7:
+    if placed < min(resolve_target(settings), capacity) * 0.7:
         warnings.append(
             f"Only {placed} POIs were placed. The road network for this preset "
             f"caps out near {capacity}; raise Cities/Towns or the world size.")
