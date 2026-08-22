@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Hydrogen 2026
+Comment=Advanced 7 Days to Die Map Generator
+Exec=/usr/local/bin/hydrogen
+Icon=applications-games
+Terminal=false
+Categories=Game;Utility;

@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+# Generated artifact: contains machine-specific absolute paths, rebuilt on demand
+poi_db.json
+TestWorld/
