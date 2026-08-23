@@ -48,6 +48,15 @@ SPLAT3_PERCENTILE = 98.0
 # map size so a 16384 world is not just a bigger version of the same four blobs.
 BIOME_CELL_BLOCKS = 2048
 
+# biomes.png is written at 1/BIOME_OUTPUT_DIVISOR of the world size. The shipped
+# Pregen06k/08k worlds do exactly this -- an 8192 world carries a 1024x1024
+# biome map -- and it matters a great deal at load time: a full-size 16384 biome
+# map took the dedicated server 79 SECONDS to decode (GenWorldFromRaw biomes
+# took 79323ms) out of a 123 second startup. Biome regions are 2048 blocks
+# across, so per-block resolution buys nothing at all.
+BIOME_OUTPUT_DIVISOR = 8
+BIOME_OUTPUT_MIN = 512
+
 # Downsample factor for deciding where water sits. Larger = fewer, bigger lakes.
 WATER_BASIN_BLOCKS = 32
 
@@ -84,9 +93,15 @@ def generate_biomes(world_dir, size=8192, weights=None, height_array=None, water
     grid_size = max(4, round((detail_size or size) / BIOME_CELL_BLOCKS))
     raw_noise = np.random.randint(0, 255, (grid_size, grid_size), dtype=np.uint8)
 
-    smooth_img = Image.fromarray(raw_noise).resize((size, size), Image.Resampling.BICUBIC)
+    # Render at the output resolution directly rather than at map scale and
+    # downsampling: it is the same picture, but a 16384 world builds a 2048px
+    # biome map from 12 MB of arrays instead of 805 MB.
+    out_size = max(min(size, BIOME_OUTPUT_MIN), size // BIOME_OUTPUT_DIVISOR)
+
+    smooth_img = Image.fromarray(raw_noise).resize(
+        (out_size, out_size), Image.Resampling.BICUBIC)
     smooth_array = np.array(smooth_img)
-    color_map = np.zeros((size, size, 3), dtype=np.uint8)
+    color_map = np.zeros((out_size, out_size, 3), dtype=np.uint8)
 
     active = {b: w for b, w in weights.items() if w > 0}
     if not active:
@@ -110,7 +125,8 @@ def generate_biomes(world_dir, size=8192, weights=None, height_array=None, water
     # not a biome colour.
 
     Image.fromarray(color_map).save(out_path)
-    print(f"[Hydrogen2026] biomes.png baked in {time.time() - start:.2f}s.")
+    print(f"[Hydrogen2026] biomes.png baked in {time.time() - start:.2f}s "
+          f"({out_size}x{out_size} for a {size} world).")
     return out_path
 
 

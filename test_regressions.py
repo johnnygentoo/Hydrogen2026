@@ -266,6 +266,40 @@ def t_water(tmp):
         assert not water[gz:gz + fz, gx:gx + fx].any(), f"{name} is in the water"
 
 
+@test("biomes.png is written at 1/8 scale, as the shipped worlds do")
+def t_biome_scale_output(tmp):
+    # A full-size 16384 biome map cost the dedicated server 79 SECONDS to decode
+    # out of a 123 second startup. Pregen08k01 is an 8192 world with a 1024x1024
+    # biome map; biome regions are 2048 blocks across so per-block resolution is
+    # wasted. Matching that is the single largest load-time win available.
+    for world, expect in ((4096, 512), (8192, 1024)):
+        _, _, h = mg.generate_heightmap(tmp, size=world, water_mode=0)
+        bp_path = mg.generate_biomes(tmp, size=world, height_array=h, water_mode=0)
+        w, hh = Image.open(bp_path).size
+        assert w == hh == expect, f"{world} world produced a {w}x{hh} biome map"
+
+
+@test("spawnpoints avoid water, using the terrain mask not the biome map")
+def t_spawn_avoids_water(tmp):
+    # This checked for a blue pixel in biomes.png. Once water was correctly
+    # removed from the biome map, that test could never match and spawnpoints
+    # silently stopped avoiding water entirely.
+    size = 2048
+    _, _, h = mg.generate_heightmap(tmp, size=size, water_mode=3)
+    wm = mg.water_mask_from_height(h, 3)
+    if not wm.any():
+        return
+    boilerplate.generate_spawnpoints(tmp, size, count=40, height_array=h,
+                                     water_mask=wm)
+    half = size // 2
+    wet = 0
+    for x, _, z in re.findall(r'position="(-?\d+),([\d.]+),(-?\d+)"',
+                              open(os.path.join(tmp, "spawnpoints.xml")).read()):
+        if wm[int(z) + half, int(x) + half]:
+            wet += 1
+    assert wet == 0, f"{wet} spawnpoints are underwater"
+
+
 @test("main.ttw is generated, valid, and unique per world")
 def t_main_ttw(tmp):
     # Proven required on a dedicated server: without it the game logs "Failed

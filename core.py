@@ -276,7 +276,7 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
     with diagnostics.stage("world-files", size=settings.size):
         boilerplate.bake_boilerplate(
             target, settings.world_name, size=settings.size,
-            height_array=height, biome_array=biome_rgb)
+            height_array=height, water_mask=water, biome_array=biome_rgb)
 
     with diagnostics.stage("overview", size=settings.size):
         # A legible picture of the world, kept out of the world folder.

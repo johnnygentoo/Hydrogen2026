@@ -35,7 +35,8 @@ def generate_map_info(world_dir, world_name, size):
     return xml_path
 
 
-def generate_spawnpoints(world_dir, size, count=15, height_array=None, biome_array=None):
+def generate_spawnpoints(world_dir, size, count=15, height_array=None,
+                         water_mask=None, biome_array=None):
     """
     Writes spawnpoints.xml with real terrain heights.
 
@@ -54,10 +55,23 @@ def generate_spawnpoints(world_dir, size, count=15, height_array=None, biome_arr
         return float(height_array[z + half, x + half]) / DTM_UNITS_PER_BLOCK
 
     def is_water(x, z):
-        if biome_array is None:
+        """
+        Water comes from the terrain mask, not from the biome map.
+
+        This used to look for a blue pixel in biomes.png. Once water was
+        correctly removed from the biome map -- no shipped world contains a blue
+        pixel -- that test could never match, so spawnpoints silently stopped
+        avoiding water. Any array indexed [z, x] works whatever its resolution;
+        biomes.png in particular is written at 1/8 of map scale.
+        """
+        if water_mask is None:
             return False
-        px = biome_array[z + half, x + half]
-        return bool(px[0] == 0 and px[1] == 0 and px[2] == 255)
+        n = np.shape(water_mask)[0]
+        if n == 0:
+            return False
+        iz = min(n - 1, max(0, int((z + half) * n / size)))
+        ix = min(n - 1, max(0, int((x + half) * n / size)))
+        return bool(water_mask[iz, ix])
 
     picked = []
     attempts = 0
@@ -194,12 +208,13 @@ def generate_main_ttw(world_dir, rng=None):
     return out_path
 
 
-def bake_boilerplate(world_dir, world_name, size, height_array=None, biome_array=None):
+def bake_boilerplate(world_dir, world_name, size, height_array=None,
+                     water_mask=None, biome_array=None):
     start = time.time()
     os.makedirs(world_dir, exist_ok=True)
     generate_map_info(world_dir, world_name, size)
     generate_spawnpoints(world_dir, size, height_array=height_array,
-                         biome_array=biome_array)
+                         water_mask=water_mask, biome_array=biome_array)
     generate_radiation(world_dir, size)
     generate_water_info(world_dir)
     generate_main_ttw(world_dir)
