@@ -31,7 +31,7 @@ INCOMPLETE_MARKER = ".hydrogen-incomplete"
 # splat1.png, splat2.png or water_info.xml and loads regardless, so those are
 # not required despite the Valve pregens carrying them.
 REQUIRED = [
-    "biomes.png", "dtm.raw", "map_info.xml", "prefabs.xml",
+    "biomes.png", "dtm.raw", "main.ttw", "map_info.xml", "prefabs.xml",
     "radiation.png", "spawnpoints.xml", "splat3.png", "splat4.png",
 ]
 
@@ -46,11 +46,11 @@ GAME_DERIVED = {
     "splat3_processed.png", "splat4_half.png", "splat4_processed.png",
 }
 
-# Both known-good worlds ship a main.ttw and we do not generate one. Its format
-# is versioned (V 2.0 and V 2.1 have different layouts) and it carries real tile
-# data -- 335 KB in Pregen08k01 against a 238-byte minimal file in the mod world.
-# Fabricating one from a partial reading of the format could crash the game
-# rather than fail cleanly, so it is reported, not invented.
+# main.ttw is the world header, and it is required. Proven on a dedicated
+# server: without it the game logs "Failed loading world header file", never
+# emits a single GenWorldFromRaw line so the terrain is never decoded, and stays
+# in "still initializing" indefinitely, kicking every joiner. It is listed in
+# REQUIRED above.
 TILE_WORLD_FILE = "main.ttw"
 
 # The complete biome palette, sampled from all three shipped worlds.
@@ -117,14 +117,6 @@ def check_world(world_dir, deep=True):
         problems.append(Problem(ERROR, "missing-file",
                                 f"{f} is missing; the game needs it."))
 
-    if TILE_WORLD_FILE not in present:
-        problems.append(Problem(
-            WARN, "no-main-ttw",
-            "main.ttw is absent. Both known-good worlds ship one and Hydrogen "
-            "does not generate it. Whether the game requires it for a hand-made "
-            "world is unverified -- if this world fails to load, this is the "
-            "first thing to suspect."))
-
     for f in sorted(OPTIONAL - present):
         problems.append(Problem(
             INFO, "optional-absent",
@@ -132,7 +124,7 @@ def check_world(world_dir, deep=True):
             f"that loads correctly does not, so this is informational."))
 
     unexpected = (present - set(REQUIRED) - GAME_DERIVED - OPTIONAL
-                  - {INCOMPLETE_MARKER, TILE_WORLD_FILE})
+                  - {INCOMPLETE_MARKER})
     for f in sorted(unexpected):
         size = os.path.getsize(os.path.join(world_dir, f))
         problems.append(Problem(
@@ -266,6 +258,20 @@ def check_world(world_dir, deep=True):
                         f"Intentional on some maps, accidental on others."))
         except Exception as e:
             problems.append(Problem(WARN, "radiation-unreadable", str(e)))
+
+    # --- main.ttw ---
+    ttw = os.path.join(world_dir, TILE_WORLD_FILE)
+    if os.path.isfile(ttw):
+        try:
+            blob = open(ttw, "rb").read()
+            if blob[:4] != b"ttw\x00":
+                problems.append(Problem(ERROR, "ttw-bad-magic",
+                                        "main.ttw does not start with the ttw magic."))
+            elif len(blob) < 40:
+                problems.append(Problem(ERROR, "ttw-truncated",
+                                        f"main.ttw is only {len(blob)} bytes."))
+        except OSError as e:
+            problems.append(Problem(ERROR, "ttw-unreadable", str(e)))
 
     # --- prefabs.xml ---
     pp = os.path.join(world_dir, "prefabs.xml")

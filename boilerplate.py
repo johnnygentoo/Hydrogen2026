@@ -141,6 +141,59 @@ def write_checksums(world_dir):
     return out_path
 
 
+# ---------------------------------------------------------------------------
+# main.ttw -- the world header
+# ---------------------------------------------------------------------------
+#
+# Omitting this file does not fail loudly. A dedicated server logs
+#     ERR Opening saved game: FileNotFoundException: .../<world>/main.ttw
+#     WRN Failed loading world header file: .../<world>/main.ttw
+# then carries on, never emits a single GenWorldFromRaw line -- so the terrain
+# is never decoded -- and sits in "still initializing" indefinitely, kicking
+# every joiner with "Server is still initializing". Ten minutes in it was still
+# refusing connections and ChunkCalc had hung. The world is unplayable.
+#
+# The file is a 238-byte header. Two independently authored worlds were compared
+# byte for byte: North Komewi County (10240 blocks, "V 2.6 (b14)") and
+# New-York-Undead-III-SE (7168 blocks, "V 2.1 (b10)"). 204 of 238 bytes are
+# identical, and every difference is either the version string or a trailing
+# 32-character hex GUID. Nothing in it encodes world size, seed or content --
+# two maps of different dimensions carry the same header.
+#
+# So this is not a format synthesised from guesswork. It is a byte-for-byte copy
+# of a header known to load on the target server, with the one clearly variable
+# field -- the GUID, length-prefixed 0x20 at the tail -- randomised per world so
+# two generated maps are not mistaken for each other.
+MAIN_TTW_TEMPLATE_B64 = (
+    "dHR3ABYAAAALViAyLjYgKGIxNCkBAAAAAgAAAAYAAAAOAAAAAAAAAAAAAAAAAAAAH4V7"
+    "QhAAAAAQAAAAEAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/"
+    "/////////wAAAAA8AAAACgAAAAAAAAAAAAAAAAAAAAAAAADgLgAAAAAAAAAAAAAAAAAA"
+    "AAAAAAEAAAAAAAAAAAAAAAcAAAAHAAAABAAAAAAAAAAEAAAAAAAAAAQAAAAAAAAABAAA"
+    "ACA0Qjc0NTIzMUFENDJENjRGQUFCRkQ5RTZEM0RBRkU3MQ=="
+)
+
+MAIN_TTW_GUID_BYTES = 32
+
+
+def generate_main_ttw(world_dir, rng=None):
+    """Writes main.ttw with a fresh world GUID."""
+    import base64
+    import random as _random
+
+    data = bytearray(base64.b64decode("".join(MAIN_TTW_TEMPLATE_B64)))
+    if data[-MAIN_TTW_GUID_BYTES - 1] != MAIN_TTW_GUID_BYTES:
+        raise RuntimeError("main.ttw template is not shaped as expected")
+
+    r = rng or _random.Random()
+    guid = "".join(r.choice("0123456789ABCDEF") for _ in range(MAIN_TTW_GUID_BYTES))
+    data[-MAIN_TTW_GUID_BYTES:] = guid.encode("ascii")
+
+    out_path = os.path.join(world_dir, "main.ttw")
+    with open(out_path, "wb") as f:
+        f.write(bytes(data))
+    return out_path
+
+
 def bake_boilerplate(world_dir, world_name, size, height_array=None, biome_array=None):
     start = time.time()
     os.makedirs(world_dir, exist_ok=True)
@@ -149,6 +202,7 @@ def bake_boilerplate(world_dir, world_name, size, height_array=None, biome_array
                          biome_array=biome_array)
     generate_radiation(world_dir, size)
     generate_water_info(world_dir)
+    generate_main_ttw(world_dir)
     write_checksums(world_dir)
     print(f"[Hydrogen2026] Boilerplate written in {time.time() - start:.2f}s.")
 

@@ -266,6 +266,26 @@ def t_water(tmp):
         assert not water[gz:gz + fz, gx:gx + fx].any(), f"{name} is in the water"
 
 
+@test("main.ttw is generated, valid, and unique per world")
+def t_main_ttw(tmp):
+    # Proven required on a dedicated server: without it the game logs "Failed
+    # loading world header file", never decodes the terrain, and sits in
+    # "still initializing" forever kicking every joiner.
+    a = boilerplate.generate_main_ttw(tmp)
+    blob = open(a, "rb").read()
+    assert blob[:4] == b"ttw\x00", "missing ttw magic"
+    assert len(blob) == 238, f"expected a 238-byte header, got {len(blob)}"
+    assert blob[-33] == 32, "GUID is not length-prefixed 0x20"
+    guid = blob[-32:].decode()
+    assert re.fullmatch(r"[0-9A-F]{32}", guid), f"bad GUID {guid!r}"
+    # Two worlds must not share an identity.
+    b = os.path.join(tmp, "second")
+    os.makedirs(b, exist_ok=True)
+    other = open(boilerplate.generate_main_ttw(b), "rb").read()
+    assert other[-32:] != blob[-32:], "two worlds got the same GUID"
+    assert other[:-32] == blob[:-32], "only the GUID may vary"
+
+
 @test("a full bake produces every world file 7DTD expects")
 def t_world_files(tmp):
     _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=2)
@@ -275,10 +295,10 @@ def t_world_files(tmp):
     poi_packer.pack_cities(tmp, map_size=SIZE, poi_db_path=DB, style_preset=3,
                            seed=9, target_pois=100)
     boilerplate.bake_boilerplate(tmp, "T", size=SIZE, height_array=h, biome_array=rgb)
-    required = {"biomes.png", "checksums.txt", "dtm.raw", "map_info.xml",
-                "prefabs.xml", "radiation.png", "spawnpoints.xml",
-                "splat1.png", "splat2.png", "splat3.png", "splat4.png",
-                "water_info.xml"}
+    required = {"biomes.png", "checksums.txt", "dtm.raw", "main.ttw",
+                "map_info.xml", "prefabs.xml", "radiation.png",
+                "spawnpoints.xml", "splat1.png", "splat2.png", "splat3.png",
+                "splat4.png", "water_info.xml"}
     missing = required - set(os.listdir(tmp))
     assert not missing, f"missing world files: {sorted(missing)}"
     assert os.path.getsize(os.path.join(tmp, "dtm.raw")) == SIZE * SIZE * 2
