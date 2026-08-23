@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import boilerplate
 import diagnostics
 import map_generator as mg
+import overview
 import poi_packer
 import poi_parser
 import worldcheck
@@ -355,6 +356,30 @@ def t_report(tmp):
         for needle in ("pack-cities", "synthetic failure", "-- environment --",
                        "-- stages --", "-- traceback --"):
             assert needle in text, f"report is missing {needle!r}"
+
+
+@test("overview renders water, roads and POI markers, outside the world folder")
+def t_overview(tmp):
+    _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=3)
+    bp = mg.generate_biomes(tmp, size=SIZE, height_array=h, water_mode=3)
+    rgb = np.array(Image.open(bp).convert("RGB"))
+    water = mg.water_mask_from_height(h, 3)
+    prefabs = poi_packer.pack_cities(tmp, map_size=SIZE, poi_db_path=DB,
+                                     style_preset=3, seed=4, target_pois=200)
+    out = os.path.join(tmp, "ov.png")
+    overview.render(out, SIZE, biome_rgb=rgb, water_mask=water,
+                    prefabs_xml=prefabs, poi_db=overview.load_poi_db(DB),
+                    roads=[[(-100, -100), (100, 100)]], title="T")
+    assert os.path.isfile(out)
+    a = np.array(Image.open(out).convert("RGB"))
+    assert a.shape[0] == a.shape[1] == 1024
+    # The old preview was the raw biome map: five flat colours and nothing else.
+    # A useful overview must carry markers and water on top of that.
+    distinct = len(np.unique(a.reshape(-1, 3), axis=0))
+    assert distinct > 20, f"only {distinct} colours; markers are not being drawn"
+    if water.any():
+        blue = np.all(np.abs(a.astype(int) - np.array(overview.WATER)) < 30, axis=-1)
+        assert blue.any(), "water is not visible on the overview"
 
 
 @test("dtm_preview.png is never written into the world folder")

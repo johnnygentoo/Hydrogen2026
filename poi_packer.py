@@ -204,7 +204,8 @@ def _segments(roads):
 
 def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_preset=0,
                 target_pois=1500, water_mask=None, seed=None,
-                city_density=2, town_density=2, wilderness_pois=None):
+                city_density=2, town_density=2, wilderness_pois=None,
+                road_sink=None):
     """
     Places POIs into lots along the road network and writes prefabs.xml.
 
@@ -271,6 +272,10 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
                                city_density=city_density,
                                town_density=town_density)
     stamp_roads(grid, roads)
+    if road_sink is not None:
+        # Hand the polylines back so the overview render can draw the street
+        # network; nothing else needs them.
+        road_sink.extend(roads)
     seg_count = sum(1 for _ in _segments(roads))
     print(f"[Hydrogen2026] Road network: {len(roads)} polylines, {seg_count} segments.")
 

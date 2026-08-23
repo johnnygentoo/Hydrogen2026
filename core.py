@@ -19,6 +19,7 @@ import boilerplate
 import diagnostics
 import map_generator
 import paths
+import overview
 import poi_packer
 import poi_parser
 import worldcheck
@@ -91,6 +92,7 @@ class BakeResult:
     poi_capacity: int
     elapsed: float
     warnings: list = field(default_factory=list)
+    overview_png: str = None
 
 
 class BakeCancelled(Exception):
@@ -258,13 +260,15 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
         water = map_generator.water_mask_from_height(height, settings.water)
 
     step(4)
+    roads = []
     with diagnostics.stage("pack-cities", size=settings.size,
                            preset=settings.preset, pois=len(pois)):
         prefabs = poi_packer.pack_cities(
             target, map_size=settings.size, poi_db_path=poi_db_path,
             style_preset=settings.preset, target_pois=resolve_target(settings),
             water_mask=water, seed=settings.seed,
-            city_density=settings.cities, town_density=settings.towns)
+            city_density=settings.cities, town_density=settings.towns,
+            road_sink=roads)
         with open(prefabs) as f:
             placed = sum(1 for line in f if "<decoration" in line)
 
@@ -273,6 +277,21 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
         boilerplate.bake_boilerplate(
             target, settings.world_name, size=settings.size,
             height_array=height, biome_array=biome_rgb)
+
+    with diagnostics.stage("overview", size=settings.size):
+        # A legible picture of the world, kept out of the world folder.
+        os.makedirs(paths.cache_dir(), exist_ok=True)
+        overview_png = os.path.join(paths.cache_dir(),
+                                    f"overview-{settings.world_name}.png")
+        try:
+            overview.render(
+                overview_png, settings.size, biome_rgb=biome_rgb,
+                water_mask=water, prefabs_xml=prefabs,
+                poi_db=overview.load_poi_db(poi_db_path), roads=roads,
+                title=settings.world_name)
+        except Exception as exc:
+            log.warning("overview render failed: %s", exc)
+            overview_png = None
 
     step(6)
     with diagnostics.stage("verify", world=target):
@@ -304,5 +323,6 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
 
     return BakeResult(
         world_dir=target, biome_png=biome_png, dtm_png=dtm_png,
-        splat_png=splat_png, prefabs_xml=prefabs, poi_count=placed,
+        splat_png=splat_png, prefabs_xml=prefabs, overview_png=overview_png,
+        poi_count=placed,
         poi_capacity=capacity, elapsed=time.time() - start, warnings=warnings)

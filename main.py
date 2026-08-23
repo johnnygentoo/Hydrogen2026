@@ -172,15 +172,23 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         stack_switcher.set_halign(Gtk.Align.CENTER)
         right_box.append(stack_switcher)
         
-        # Setup the 3 view canvases
+        # Overview first: it is the only one of these that reads as a map.
+        self.overview_pic = self.create_tab_canvas("Overview")
         self.biome_pic = self.create_tab_canvas("Biomes Map")
         self.dtm_pic = self.create_tab_canvas("Heightmap (DTM)")
         self.splat_pic = self.create_tab_canvas("Splat Textures")
-        
+
         right_box.append(self.stack)
-        
+
+        self.progress = Gtk.ProgressBar()
+        self.progress.set_show_text(True)
+        self.progress.set_text("Ready to generate.")
+        self.progress.set_visible(False)
+        right_box.append(self.progress)
+
         self.status_label = Gtk.Label(label="Ready to generate.")
         self.status_label.add_css_class("dim-label")
+        self.status_label.set_wrap(True)
         right_box.append(self.status_label)
         
         paned.set_end_child(right_box)
@@ -273,9 +281,12 @@ class HydrogenWindow(Gtk.ApplicationWindow):
             button.set_sensitive(True)
             return
 
+        self.progress.set_visible(True)
+        self.progress.set_fraction(0.0)
+        self.progress.set_text("Starting...")
+
         def progress(i, total, msg):
-            GLib.idle_add(self.status_label.set_label,
-                          f"Step {i + 1} of {total}: {msg}")
+            GLib.idle_add(self._set_progress, i, total, msg)
 
         def bake():
             # The pipeline lives in core.bake(), shared with the Qt wizard, so
@@ -296,14 +307,30 @@ class HydrogenWindow(Gtk.ApplicationWindow):
 
         threading.Thread(target=bake, daemon=True).start()
 
+    def _set_progress(self, i, total, msg):
+        """
+        Advances the bar to the START of step i and shows what is running. The
+        heightmap stage alone takes 31 seconds on a 16384 map, so a static
+        label with no bar looked indistinguishable from a hang.
+        """
+        self.progress.set_fraction(i / float(total))
+        self.progress.set_text(f"Step {i + 1} of {total}: {msg}")
+        self.status_label.set_label(msg)
+        return False
+
     def on_generation_complete(self, result, button):
-        for pic, path in ((self.biome_pic, result.biome_png),
+        self.progress.set_fraction(1.0)
+        self.progress.set_text(f"Done - {result.poi_count:,} POIs")
+
+        for pic, path in ((self.overview_pic, result.overview_png),
+                          (self.biome_pic, result.biome_png),
                           (self.dtm_pic, result.dtm_png),
                           (self.splat_pic, result.splat_png)):
             if path and os.path.exists(path):
                 pic.set_filename(path)
                 pic._placeholder.set_visible(False)
 
+        self.stack.set_visible_child_name("overview")
         msg = (f"Done. {result.poi_count:,} POIs in {result.elapsed:.0f}s "
                f"-> {result.world_dir}")
         if result.warnings:
@@ -314,6 +341,8 @@ class HydrogenWindow(Gtk.ApplicationWindow):
 
     def on_generation_failed(self, exc, button, report=None):
         stage = getattr(exc, "hydrogen_stage", None)
+        self.progress.set_fraction(0.0)
+        self.progress.set_text(f"Failed during '{stage}'" if stage else "Failed")
         where = f" during '{stage}'" if stage else ""
         self.status_label.set_label(f"Failed{where}: {type(exc).__name__}: {exc}")
         button.set_sensitive(True)
