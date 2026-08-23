@@ -41,7 +41,7 @@ def test(name):
 @test("heightmap: no uint16 wraparound from bicubic ringing")
 def t_wraparound(tmp):
     for elev in range(5):
-        lo, hi, _ = mg.ELEVATION_BANDS[elev]
+        lo, hi = mg.ELEVATION_BANDS[elev][:2]
         _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=3, elev_mode=elev)
         assert h.max() <= hi + 1, f"elev {elev}: max {h.max()} exceeds band ceiling {hi}"
         assert h.min() >= 0, f"elev {elev}: min {h.min()} is negative"
@@ -59,13 +59,35 @@ def t_makedirs(tmp):
     boilerplate.bake_boilerplate(fresh, "x", size=SIZE, height_array=h)
 
 
-@test("elevation dropdown changes the terrain")
+@test("elevation dropdown changes the terrain, and Flat is actually flat")
 def t_elevation(tmp):
     relief = []
     for elev in (0, 2, 4):
         _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=0, elev_mode=elev)
         relief.append(float(h.max() - h.min()))
     assert relief[0] < relief[1] < relief[2], f"relief not monotonic: {relief}"
+    # Flat used the FINEST noise grid, producing a 16-block bump every 32 blocks:
+    # the roughest setting available, and it rendered as television static.
+    # Landform size must grow as terrain gets calmer, not shrink.
+    features = [mg.ELEVATION_BANDS[e][2] for e in range(5)]
+    assert features == sorted(features, reverse=True), \
+        f"calmer terrain must have BROADER landforms, got {features}"
+
+
+@test("terrain is fractal, not one layer of upscaled noise")
+def t_fbm(tmp):
+    # A single bicubic-upscaled random grid can only make lava-lamp blobs. Real
+    # terrain carries detail at several scales, so the power in fine detail must
+    # be non-trivial relative to the broad shape.
+    for elev in (2, 4):
+        assert mg.ELEVATION_BANDS[elev][3] >= 5, "too few octaves for real terrain"
+        _, _, h = mg.generate_heightmap(tmp, size=512, water_mode=0, elev_mode=elev)
+        f = h.astype(np.float32)
+        coarse = np.array(Image.fromarray(f, mode="F").resize(
+            (32, 32), Image.Resampling.BOX).resize((512, 512), Image.Resampling.BICUBIC))
+        detail = float(np.std(f - coarse))
+        assert detail > 0.02 * float(np.std(f)), \
+            f"elev {elev}: no fine detail above the broad shape"
 
 
 @test("splat maps: all four exist, RGBA, splat3 sparse and blue-free")

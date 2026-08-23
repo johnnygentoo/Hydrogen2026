@@ -33,7 +33,7 @@ INCOMPLETE_MARKER = ".hydrogen-incomplete"
 
 Image.MAX_IMAGE_PIXELS = None
 
-WORLD_SIZES = [4096, 8192, 10240, 16384]
+WORLD_SIZES = [4096, 6144, 8192, 10240, 12288, 16384]
 ELEVATION_LABELS = ["Flat", "Smooth Hills", "Default", "Mountainous", "Extreme"]
 WATER_LABELS = ["None", "Ponds Only", "Lakes", "Rivers & Lakes"]
 PRESET_LABELS = ["Standard Generation", "Morioh (Suburban Paradise)",

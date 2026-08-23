@@ -89,7 +89,9 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         preset_opts = ["Standard Generation", "Morioh (Suburban Paradise)", "Mega-City One (Judge Dredd)", "Chicago (Grid Block)", "Wasteland Nightmare"]
         self.preset_combo = self.add_dropdown(left_box, "Architectural Style (Preset)", preset_opts, 0)
         
-        self.size_combo = self.add_dropdown(left_box, "World Size", ["4096", "8192", "10240", "16384"], 1)
+        self.size_combo = self.add_dropdown(
+            left_box, "World Size", [str(s) for s in core.WORLD_SIZES],
+            core.WORLD_SIZES.index(8192))
         self.elev_combo = self.add_dropdown(left_box, "Landscape / Elevation", ["Flat", "Smooth Hills", "Default", "Mountainous", "Extreme"], 2)
         self.water_combo = self.add_dropdown(left_box, "Water Bodies", ["None", "Ponds Only", "Lakes", "Rivers & Lakes"], 3)
         self.cities_combo = self.add_dropdown(left_box, "Cities", ["None", "Few", "Default", "Many", "Mega Cities"], 2)
@@ -183,7 +185,9 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         self.progress = Gtk.ProgressBar()
         self.progress.set_show_text(True)
         self.progress.set_text("Ready to generate.")
-        self.progress.set_visible(False)
+        # Visible from the start: a bar that only appears once work begins is a
+        # bar nobody knows exists.
+        self.progress.set_visible(True)
         right_box.append(self.progress)
 
         self.status_label = Gtk.Label(label="Ready to generate.")
@@ -256,8 +260,7 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         self.status_label.set_label(f"Generating {world_name}...")
         button.set_sensitive(False)
 
-        sizes = [4096, 8192, 10240, 16384]
-        world_size = sizes[self.size_combo.get_selected()]
+        world_size = core.WORLD_SIZES[self.size_combo.get_selected()]
         water_mode = self.water_combo.get_selected()
         style_idx = self.preset_combo.get_selected()
         elev_mode = self.elev_combo.get_selected()

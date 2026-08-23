@@ -114,17 +114,50 @@ def generate_biomes(world_dir, size=8192, weights=None, height_array=None, water
     return out_path
 
 
-# Landscape/Elevation dropdown -> (floor, ceiling) in dtm units, and the noise
-# grid divisor. 256 units per block, so (5000, 45000) spans about 156 blocks.
-# The dropdown was read in main.py and discarded; every setting produced the
-# same terrain.
+# Landscape/Elevation -> (floor, ceiling, feature_blocks, octaves, persistence).
+# 256 dtm units per block, so (5000, 45000) spans about 156 blocks.
+#
+# feature_blocks is the size of the LARGEST landform. The previous table stored
+# a divisor instead, and had it backwards: Flat used the finest grid, giving a
+# 16-block bump every 32 blocks -- terrain that read as television static and
+# was the bumpiest setting available, while Extreme was the smoothest. Larger
+# feature_blocks now means broader landforms, consistently.
+#
+# octaves/persistence drive fractal detail. One layer of upscaled noise can only
+# ever produce lava-lamp blobs; stacking octaves at halving amplitude and
+# doubling frequency is what gives ridgelines, valleys and foothills.
 ELEVATION_BANDS = {
-    0: (18000, 22000, 32),    # Flat
-    1: (14000, 30000, 48),    # Smooth Hills
-    2: (5000, 45000, 64),     # Default
-    3: (3000, 56000, 96),     # Mountainous
-    4: (1500, 64000, 128),    # Extreme
+    0: (19000, 21500, 3000, 3, 0.35),   # Flat
+    1: (15000, 30000, 2400, 4, 0.42),   # Smooth Hills
+    2: (5000, 45000, 2000, 5, 0.50),    # Default
+    3: (3000, 56000, 1600, 6, 0.55),    # Mountainous
+    4: (1500, 64000, 1300, 6, 0.60),    # Extreme
 }
+
+# Octaves are built at this working resolution and upscaled once. Running every
+# octave at 16384 would take minutes; terrain detail finer than a few blocks is
+# not meaningful in a heightmap anyway.
+FBM_WORK_RES = 2048
+
+
+def _fbm(work, feature_cells, octaves, persistence):
+    """Fractal Brownian motion: stacked noise octaves, 0..1."""
+    total = np.zeros((work, work), dtype=np.float32)
+    amplitude, norm = 1.0, 0.0
+    cells = max(2, feature_cells)
+    for _ in range(octaves):
+        noise = np.random.random((cells, cells)).astype(np.float32)
+        layer = np.array(Image.fromarray(noise, mode="F").resize(
+            (work, work), Image.Resampling.BICUBIC))
+        total += layer * amplitude
+        norm += amplitude
+        amplitude *= persistence
+        cells *= 2
+        if cells > work:
+            break
+    total /= max(norm, 1e-6)
+    lo, hi = float(total.min()), float(total.max())
+    return (total - lo) / max(hi - lo, 1e-6)
 
 
 def water_mask_from_height(height_array, water_mode, basin_blocks=None):
@@ -169,26 +202,40 @@ def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2,
     os.makedirs(preview_dir, exist_ok=True)
     png_path = os.path.join(preview_dir, "dtm_preview.png")
 
-    floor, ceiling, divisor = ELEVATION_BANDS.get(elev_mode, ELEVATION_BANDS[2])
+    floor, ceiling, feature_blocks, octaves, persistence = ELEVATION_BANDS.get(
+        elev_mode, ELEVATION_BANDS[2])
+    world = detail_size or size
     print(f"[Hydrogen2026] Baking {size}x{size} dtm.raw "
-          f"(elevation {floor}-{ceiling}, ~{(ceiling - floor) / 256:.0f} blocks)...")
+          f"(elevation {floor}-{ceiling}, ~{(ceiling - floor) / 256:.0f} blocks, "
+          f"{octaves} octaves, {feature_blocks}-block landforms)...")
 
-    grid_size = max(4, (detail_size or size) // divisor)
-    raw_noise = np.random.uniform(floor, ceiling, (grid_size, grid_size)).astype(np.float32)
+    work = min(size, FBM_WORK_RES)
+    # Cells across the world so that each cell spans feature_blocks. Writing
+    # this the other way up made the first octave larger than the working
+    # resolution, so it downsampled into pure noise and the loop broke out
+    # after one layer -- every setting rendered as flat grey static.
+    feature_cells = max(2, round(world / float(feature_blocks)))
+    field = _fbm(work, feature_cells, octaves, persistence)
+    raw_noise = (floor + field * (ceiling - floor)).astype(np.float32)
+    grid_size = work
 
     if water_mode == 3:
         print("[Hydrogen2026] Carving river trenches into heightmap...")
         for _ in range(4):
             x0, y0 = 0, np.random.randint(0, grid_size)
             x1, y1 = grid_size - 1, np.random.randint(0, grid_size)
-            dist = int(np.hypot(x1 - x0, y1 - y0))
+            dist = int(np.hypot(x1 - x0, y1 - y0)) * 2
             if dist <= 0:
                 continue
             for sx, sy in zip(np.linspace(x0, x1, dist), np.linspace(y0, y1, dist)):
-                ix = int(sx) + np.random.randint(-2, 3)
-                iy = int(sy) + np.random.randint(-2, 3)
+                ix = int(sx) + np.random.randint(-6, 7)
+                iy = int(sy) + np.random.randint(-6, 7)
                 if 0 <= ix < grid_size and 0 <= iy < grid_size:
-                    raw_noise[iy, ix] = max(DTM_MIN, floor - 3000)
+                    # Carve a trench a few cells wide so it survives the upscale
+                    # as a river rather than a hairline.
+                    lo_i, hi_i = max(0, iy - 2), min(grid_size, iy + 3)
+                    lo_j, hi_j = max(0, ix - 2), min(grid_size, ix + 3)
+                    raw_noise[lo_i:hi_i, lo_j:hi_j] = max(DTM_MIN, floor - 3000)
 
     smooth_img = Image.fromarray(raw_noise, mode="F").resize(
         (size, size), Image.Resampling.BICUBIC
@@ -211,16 +258,40 @@ def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2,
 
     smooth_array.tofile(out_path)
 
-    span = float(smooth_array.max() - smooth_array.min())
-    if span > 0:
-        normalized = ((smooth_array.astype(np.float32) - smooth_array.min()) / span * 255)
-    else:
-        normalized = np.zeros_like(smooth_array, dtype=np.float32)
-    Image.fromarray(normalized.astype(np.uint8)).save(png_path)
+    _write_relief_preview(png_path, smooth_array)
 
     print(f"[Hydrogen2026] dtm.raw baked in {time.time() - start:.2f}s "
           f"(range {smooth_array.min()}-{smooth_array.max()}).")
     return out_path, png_path, smooth_array
+
+
+def _write_relief_preview(png_path, height, max_px=1600):
+    """
+    Hillshaded relief preview.
+
+    The old preview min-max normalised, so Flat and Extreme rendered at
+    identical full contrast and neither told you anything about actual
+    elevation. Brightness is now absolute across the whole elevation range the
+    tool can produce, and a light source picks out the landforms, so Flat looks
+    flat and Mountainous looks mountainous.
+    """
+    h = height
+    if h.shape[0] > max_px:
+        step = h.shape[0] // max_px
+        h = h[::step, ::step]
+    h = h.astype(np.float32)
+
+    lo = float(min(b[0] for b in ELEVATION_BANDS.values()))
+    hi = float(max(b[1] for b in ELEVATION_BANDS.values()))
+    base = np.clip((h - lo) / max(hi - lo, 1.0), 0.0, 1.0)
+
+    # Light from the north-west, exaggerated so gentle terrain is still visible.
+    gy, gx = np.gradient(h / 256.0)
+    shade = np.clip(0.5 + (gx + gy) * 0.06, 0.0, 1.0)
+
+    img = np.clip((0.35 + 0.65 * base) * (0.45 + 0.55 * shade), 0, 1)
+    Image.fromarray((img * 255).astype(np.uint8)).save(png_path)
+    return png_path
 
 
 def generate_splatmaps(world_dir, size, height_array):
