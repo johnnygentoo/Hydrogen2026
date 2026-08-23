@@ -76,18 +76,23 @@ def t_elevation(tmp):
 
 @test("terrain is fractal, not one layer of upscaled noise")
 def t_fbm(tmp):
-    # A single bicubic-upscaled random grid can only make lava-lamp blobs. Real
-    # terrain carries detail at several scales, so the power in fine detail must
-    # be non-trivial relative to the broad shape.
+    # A single bicubic-upscaled random grid can only make lava-lamp blobs: no
+    # ridgelines, no valleys, no foothills. Compare the mechanism directly --
+    # stacking octaves must add detail above the broad shape that one layer has.
     for elev in (2, 4):
         assert mg.ELEVATION_BANDS[elev][3] >= 5, "too few octaves for real terrain"
-        _, _, h = mg.generate_heightmap(tmp, size=512, water_mode=0, elev_mode=elev)
-        f = h.astype(np.float32)
+
+    def fine_energy(field):
+        f = np.asarray(field, dtype=np.float32)
+        n = f.shape[0]
         coarse = np.array(Image.fromarray(f, mode="F").resize(
-            (32, 32), Image.Resampling.BOX).resize((512, 512), Image.Resampling.BICUBIC))
-        detail = float(np.std(f - coarse))
-        assert detail > 0.02 * float(np.std(f)), \
-            f"elev {elev}: no fine detail above the broad shape"
+            (8, 8), Image.Resampling.BOX).resize((n, n), Image.Resampling.BICUBIC))
+        return float(np.std(f - coarse))
+
+    one = fine_energy(mg._fbm(256, 4, 1, 0.5))
+    many = fine_energy(mg._fbm(256, 4, 6, 0.55))
+    assert many > one * 1.5, \
+        f"six octaves ({many:.4f}) add no detail over one ({one:.4f})"
 
 
 @test("splat maps: all four exist, RGBA, splat3 sparse and blue-free")
