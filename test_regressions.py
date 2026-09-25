@@ -474,6 +474,15 @@ def t_preview_not_in_world(tmp):
     assert os.path.exists(os.path.join(cache, "dtm_preview.png"))
 
 
+@test("world names that escape the worlds folder are refused")
+def t_world_name(tmp):
+    import core
+    for bad in ("..", ".", "name."):
+        s = core.BakeSettings(world_name=bad, mod_paths=["x"])
+        assert core.validate(s), f"{bad!r} was accepted"
+    assert not core.validate(core.BakeSettings(world_name="Ok.World", mod_paths=["x"]))
+
+
 def main():
     import io, contextlib
     passed = failed = 0

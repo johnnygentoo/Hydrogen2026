@@ -129,6 +129,11 @@ def validate(settings):
         problems.append("Enter a world name.")
     elif any(c in name for c in '\\/:*?"<>|'):
         problems.append('World name cannot contain \\ / : * ? " < > |')
+    elif name.strip(".") == "" or name.endswith("."):
+        # "." and ".." pass the character check but resolve to the worlds
+        # folder and its parent, so the world files would be written straight
+        # into 7DaysToDie/. Windows also silently drops a trailing dot.
+        problems.append("World name cannot be dots only or end with a dot.")
     if settings.size not in WORLD_SIZES:
         problems.append(f"World size must be one of {WORLD_SIZES}.")
     if not settings.mod_paths:
@@ -295,19 +300,29 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
 
     step(6)
     with diagnostics.stage("verify", world=target):
-        try:
-            os.remove(marker)
-        except OSError:
-            pass
-        problems = worldcheck.check_world(target)
+        # The marker stays until the world has passed. Removing it first left
+        # a world that failed validation looking exactly like a finished one.
+        problems = [p for p in worldcheck.check_world(target)
+                    if p.code != "bake-interrupted"]
         errors = [p for p in problems if p.severity == worldcheck.ERROR]
         for p in problems:
             log.log(logging.ERROR if p.severity == worldcheck.ERROR
                     else logging.WARNING, "worldcheck %s", p)
         if errors:
+            try:
+                with open(marker, "w") as f:
+                    f.write("This world was generated but failed validation and "
+                            "will not load:\n"
+                            + "".join(f"  {p}\n" for p in errors))
+            except OSError:
+                pass
             raise WorldInvalid(
                 "The world was generated but failed validation:\n  "
                 + "\n  ".join(str(p) for p in errors), problems)
+        try:
+            os.remove(marker)
+        except OSError:
+            pass
         warnings.extend(str(p) for p in problems
                         if p.severity == worldcheck.WARN)
 

@@ -589,10 +589,18 @@ class GeneratePage(QWizardPage):
     def isComplete(self):
         return self._finished
 
+    def busy(self):
+        return bool(self.worker and self.worker.isRunning())
+
     def cleanupPage(self):
-        if self.worker and self.worker.isRunning():
+        # Back is disabled while a bake runs, so this is a last resort. Cancel
+        # is only polled between stages, and one stage of a 16384 map runs
+        # far past the old 3-second wait -- leaving the bake writing into the
+        # folder while a second one could be started over it. Wait it out.
+        if self.busy():
             self.worker.cancel()
-            self.worker.wait(3000)
+            self.stage.setText("Cancelling after the current step...")
+            self.worker.wait()
 
 
 class FinishPage(QWizardPage):
@@ -658,9 +666,27 @@ class HydrogenWizard(QWizard):
         self.setOption(QWizard.WizardOption.NoBackButtonOnStartPage, True)
         self.setMinimumSize(760, 540)
 
+        self._generate_page = GeneratePage()
         for page in (WelcomePage(), WorldPage(), TerrainPage(), BiomePage(),
-                     CityPage(), ModPage(), GeneratePage(), FinishPage()):
+                     CityPage(), ModPage(), self._generate_page, FinishPage()):
             self.addPage(page)
+
+    def reject(self):
+        """
+        Cancel, Escape and the window's close button all land here. Closing
+        while the bake thread runs destroyed a running QThread, which aborts
+        the whole process mid-write. Ask the bake to stop and close once it
+        has.
+        """
+        page = self._generate_page
+        if page.busy():
+            if not page.worker.property("closing"):
+                page.worker.setProperty("closing", True)
+                page.worker.cancel()
+                page.stage.setText("Cancelling after the current step...")
+                page.worker.finished.connect(lambda: QWizard.reject(self))
+            return
+        super().reject()
 
 
 class _NullStream:

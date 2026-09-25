@@ -158,25 +158,10 @@ def build_poi_database(directories, output_file="poi_db.json"):
 
 
 def scan_for_mod_folders():
-    """Scans common 7DTD mod paths and returns a list of folders containing POIs."""
-    base_prefabs = "/steam/Games/steamapps/common/7 Days To Die/Data/Prefabs"
-    mod_roots = [
-        "/steam/Games/steamapps/common/7 Days To Die/Mods",
-        os.path.expanduser("~/7daystojojo/staging/mods"),
-    ]
-
-    mods = []
-    if os.path.exists(base_prefabs):
-        mods.append({"name": "Vanilla 7DTD POIs", "path": base_prefabs})
-
-    for base in mod_roots:
-        if not os.path.isdir(base):
-            continue
-        for mod in sorted(os.listdir(base)):
-            prefabs_path = os.path.join(base, mod, "Prefabs")
-            if os.path.isdir(prefabs_path):
-                mods.append({"name": f"[Mod] {mod}", "path": prefabs_path})
-    return mods
+    """Every prefab source the game install and Mods folders provide; see
+    paths.mod_prefab_dirs, which finds the game on any Steam library."""
+    import paths
+    return paths.mod_prefab_dirs()
 
 
 if __name__ == "__main__":

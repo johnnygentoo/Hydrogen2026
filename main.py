@@ -15,7 +15,7 @@ import diagnostics
 import map_generator
 import poi_packer
 import boilerplate
-import poi_parser
+import paths
 
 # Resolve everything against the script's own directory. The Makefile wrapper
 # cd's here before running, but the module also has to work when launched from
@@ -130,7 +130,11 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         left_box.append(self.mod_list_box)
         
         self.mod_checkboxes = {}
-        mods = poi_parser.scan_for_mod_folders()
+        # Same discovery as the Qt wizard: Steam libraries from the registry
+        # and libraryfolders.vdf, plus both Mods folders. The old scan only
+        # looked under one hardcoded /steam path, so on any other machine the
+        # vanilla POIs were never offered.
+        mods = paths.mod_prefab_dirs()
         if not mods:
             no_mods = Gtk.Label(label="No Mod POIs found.", halign=Gtk.Align.START)
             no_mods.add_css_class("dim-label")
@@ -255,8 +259,6 @@ class HydrogenWindow(Gtk.ApplicationWindow):
             self.status_label.set_label("Enter a world name first.")
             return
 
-        target_dir = os.path.expanduser(
-            f"~/.local/share/7DaysToDie/GeneratedWorlds/{world_name}")
         self.status_label.set_label(f"Generating {world_name}...")
         button.set_sensitive(False)
 
@@ -275,8 +277,8 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         settings = core.BakeSettings(
             world_name=world_name, size=world_size, elevation=elev_mode,
             water=water_mode, preset=style_idx, cities=city_mode,
-            towns=town_mode, biomes=weights, mod_paths=active_mod_paths,
-            output_dir=target_dir)
+            towns=town_mode, biomes=weights, mod_paths=active_mod_paths)
+        target_dir = settings.resolved_output_dir()
 
         problems = core.validate(settings)
         if problems:
