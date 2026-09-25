@@ -74,6 +74,10 @@ def parse_poi_xml(xml_path):
         "name": os.path.basename(xml_path)[:-4],
         "path": xml_path,
         "size_x": 0, "size_y": 0, "size_z": 0,
+        # Blocks the prefab sinks below its ground level (negative in almost
+        # every vanilla POI: foundations, basements, the sunken part of a
+        # quarry). Needed to know how tall a building stands ABOVE the ground.
+        "y_offset": 0,
         "zoning": "none",
         "townships": "any",
         "tags": [],
@@ -92,6 +96,11 @@ def parse_poi_xml(xml_path):
                     poi_data["size_z"] = int(parts[2].strip())
                 except ValueError:
                     return None
+        elif name == "YOffset":
+            try:
+                poi_data["y_offset"] = int(value.strip())
+            except ValueError:
+                pass
         elif name == "Zoning":
             poi_data["zoning"] = value.lower()
         elif name == "AllowedTownships":

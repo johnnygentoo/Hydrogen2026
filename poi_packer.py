@@ -4,22 +4,78 @@ import random
 import time
 import numpy as np
 
-# Gap left between neighbouring lots, in blocks.
-LOT_GAP = 4
+import map_generator
+import towns
 
 # Tags that mark a POI as belonging out in the country rather than in a town.
 WILDERNESS_TAGS = ("wilderness", "rural", "countryresidential", "countrytown",
                    "oldwest", "farm")
 
-# Wilderness POIs per million blocks when not specified. Real worlds carry
-# 79-171 POIs per million blocks in total; this is the out-of-town share.
-WILDERNESS_PER_MBLOCK = 22
-
-# Half-width of a road surface, in blocks.
+# Half-width of a road surface, in blocks. Streets are 10 wide; the highways
+# between hubs are 16, close to the ~20-block asphalt in Pregen08k01's splat3.
 ROAD_HALF_WIDTH = 5
+TRUNK_HALF_WIDTH = 8
+
+# Trunk roads are routed on a coarse grid: one cell per this many blocks,
+# never finer than ROUTE_CELL_MIN. Water is impassable; climbing costs extra.
+ROUTE_CELL_MIN = 8
+ROUTE_GRID = 512
+ROUTE_SLOPE_COST = 6.0
+# Simplification tolerance for the routed path, in cells.
+ROUTE_SIMPLIFY = 1.5
+
+# The terrain under a road is smoothed along its length with this window
+# (blocks) and blended out to this many half-widths either side.
+ROAD_PROFILE_WINDOW = 48
+ROAD_SKIRT_HALF_WIDTHS = 3
+# Road grading works tile by tile so a long diagonal road never materialises
+# its whole bounding box.
+ROAD_TILE = 128
+
+# Steepest a graded road may climb, in blocks per block of travel. Smoothing
+# alone left 1.6 on Extreme terrain -- a wall, not a road. A road that has to
+# climb faster than this is cut into the hill (or built up on a fill) instead.
+MAX_ROAD_GRADE = 0.5
+
+# Buildings keep this many blocks clear of any lake. The lake and its rim are
+# never regraded (see pack_cities), so a lot needs a little dry ground between
+# its edge and the shore to blend its skirt into.
+LAKE_SHORE_GAP = 4
+
+# dtm.raw stores 256 units per block (see boilerplate.DTM_UNITS_PER_BLOCK).
+DTM_UNITS_PER_BLOCK = 256
+
+# Every shipped world flattens the terrain under a POI to exactly one level and
+# writes the decoration's y as that level plus one: sampling Pregen08k01 gives
+# terrain 47.2 under a house whose y is 48, 40.2 under a quarry at 41, and so
+# on for 96% of its 5302 decorations. The 0.2-block remainder is what the
+# game's own generator leaves, so it is reproduced rather than rounded away.
+GROUND_FRACTION = int(0.2 * DTM_UNITS_PER_BLOCK)
+
+# A lot whose ground varies more than this (in blocks) is not built on: the
+# flattening would carve a cliff into a hillside. Vanilla's steepest lots
+# (army_camp_02 in Pregen08k01) span about six blocks; eight keeps the ramps
+# between neighbouring lots walkable.
+MAX_LOT_SLOPE_BLOCKS = 8
+
+# Flattening a lot on sloping ground leaves a step at its edge; the surrounding
+# terrain is blended out to meet it. Run (blocks of horizontal blend) per block
+# of vertical difference, with bounds.
+SKIRT_RUN_PER_BLOCK = 3
+SKIRT_MIN, SKIRT_MAX = 4, 64
+
+# Where two lots sit close together their skirts fight over the gap and the
+# later one wins, leaving a step at the earlier lot's edge. After every lot is
+# stamped, the free cells within this margin of each lot are relaxed toward
+# the mean of their neighbours, which turns the gap into a ramp.
+RELAX_MARGIN = 8
+RELAX_ITERATIONS = 12
+
+# The world is 256 blocks tall. A skyscraper whose roof would poke through that
+# ceiling gets clipped by the game, so it is refused instead.
+WORLD_HEIGHT = 255
 
 PRESET_STANDARD, PRESET_MORIOH, PRESET_MEGACITY, PRESET_CHICAGO, PRESET_WASTELAND = range(5)
-
 
 class OccupancyGrid:
     """
@@ -74,125 +130,546 @@ def _polyline(points):
     return [(int(x), int(z)) for x, z in points]
 
 
-# GUI dropdown index -> multiplier. Cities is None/Few/Default/Many/Mega Cities,
-# Towns is None/Few/Default/Many. Both were read in main.py and then discarded;
-# they now drive how much road network exists, which is what actually determines
-# how many POIs a map can hold.
-CITY_SCALE = {0: 0.0, 1: 0.5, 2: 1.0, 3: 1.8, 4: 3.0}
-TOWN_SCALE = {0: 0.0, 1: 0.5, 2: 1.0, 3: 2.0}
-
-
-def build_road_network(map_size, style_preset, rng, city_density=2, town_density=2):
+class RoadNetwork(list):
     """
-    Returns a list of polylines in world coordinates.
-
-    Every preset must produce at least one road. The old code derived roads from
-    `range(len(hubs) - 1)`, so the single-hub Mega-City preset drew zero roads,
-    fell through to a random-scatter fallback, and produced a 'megacity' that was
-    uniform noise with no streets in it.
+    A list of polylines in world coordinates, plus what the packer needs to
+    know about them: the first `trunk_count` polylines are highways, the rest
+    are streets; `hubs` are the settlement centres; `settlements` the
+    towns.Settlement layouts the streets belong to; `half_widths`, when set,
+    the half-width of each polyline (streets differ by settlement kind).
     """
-    half = map_size // 2
-    reach = int(map_size * 0.36)
-    cities = CITY_SCALE.get(city_density, 1.0)
-    towns = TOWN_SCALE.get(town_density, 1.0)
-    roads = []
+    trunk_count = 0
+    hubs = ()
+    settlements = ()
+    half_widths = None
 
-    def branch_streets(trunk, count, spacing):
+    def half_width(self, index):
+        if self.half_widths is not None and index < len(self.half_widths):
+            return self.half_widths[index]
+        return TRUNK_HALF_WIDTH if index < self.trunk_count else ROAD_HALF_WIDTH
+
+    def adopt(self, other):
+        """Copies everything but the polylines from another network."""
+        self.trunk_count = other.trunk_count
+        self.hubs = other.hubs
+        self.settlements = other.settlements
+        self.half_widths = other.half_widths
+
+
+class _Terrain:
+    """
+    Coarse view of the map for routing: which cells are water, and the mean
+    height of each cell in blocks. None of the full-resolution arrays are
+    touched again after construction.
+    """
+
+    def __init__(self, map_size, water_mask, height_array):
+        self.size = map_size
+        self.cell = max(ROUTE_CELL_MIN, map_size // ROUTE_GRID)
+        n = map_size // self.cell
+        self.n = n
+        c = self.cell
+        if water_mask is not None and water_mask.shape[0] == map_size:
+            self.water = water_mask.reshape(n, c, n, c).any(axis=(1, 3))
+        else:
+            self.water = np.zeros((n, n), dtype=bool)
+        if height_array is not None and height_array.shape[0] == map_size:
+            self.height = (height_array.reshape(n, c, n, c)
+                           .mean(axis=(1, 3), dtype=np.float32) / 256.0)
+        else:
+            self.height = np.zeros((n, n), dtype=np.float32)
+
+    def to_cell(self, x, z):
+        half = self.size // 2
+        cx = min(self.n - 1, max(0, int(x + half) // self.cell))
+        cz = min(self.n - 1, max(0, int(z + half) // self.cell))
+        return cx, cz
+
+    def to_world(self, cx, cz):
+        half = self.size // 2
+        return (cx * self.cell + self.cell // 2 - half,
+                cz * self.cell + self.cell // 2 - half)
+
+    def is_water(self, x, z):
+        cx, cz = self.to_cell(x, z)
+        return bool(self.water[cz, cx])
+
+    def nearest_land(self, x, z):
+        """The dry cell centre closest to (x, z), or (x, z) if it is dry."""
+        if not self.is_water(x, z):
+            return int(x), int(z)
+        dry_z, dry_x = np.nonzero(~self.water)
+        if dry_z.size == 0:
+            return int(x), int(z)
+        cx, cz = self.to_cell(x, z)
+        i = int(np.argmin((dry_x - cx) ** 2 + (dry_z - cz) ** 2))
+        return self.to_world(int(dry_x[i]), int(dry_z[i]))
+
+    def route(self, a, b, avoid=None):
         """
-        Hangs side streets off the existing trunk roads as T junctions.
-
-        Anchoring every side street to the hub itself stacks them all on one
-        point: six streets sharing an origin means their first lots all fight for
-        the same ground, and on a 4096 map that was 999 of 1503 rejections.
-        Spreading the origins along the trunk is both denser and what a street
-        network actually looks like.
+        A* from world point a to world point b across land, 8-connected,
+        paying extra to climb. Returns a polyline in world coordinates, or
+        None if b cannot be reached (an island, or a hub ringed by water).
+        avoid, a coarse bool grid like self.water, marks cells the route may
+        not cross (other towns); the cells around both ends are always open.
         """
-        anchors = []
-        for line in trunk:
-            for (ax, az), (bx, bz) in zip(line, line[1:]):
-                seg = float(np.hypot(bx - ax, bz - az))
-                if seg < 2 * ROAD_HALF_WIDTH:
+        import heapq
+        sa, sb = self.to_cell(*a), self.to_cell(*b)
+        if self.water[sa[1], sa[0]] or self.water[sb[1], sb[0]]:
+            return None
+        n = self.n
+        h = self.height
+        water = self.water
+        if avoid is not None:
+            water = water | avoid
+            for cx, cz in (sa, sb):
+                water[max(0, cz - 2):cz + 3, max(0, cx - 2):cx + 3] = self.water[
+                    max(0, cz - 2):cz + 3, max(0, cx - 2):cx + 3]
+        best = {sa: 0.0}
+        came = {}
+        heap = [(0.0, sa)]
+        steps = ((1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+                 (1, 1, 1.41421), (1, -1, 1.41421), (-1, 1, 1.41421), (-1, -1, 1.41421))
+        cell = float(self.cell)
+        while heap:
+            f, cur = heapq.heappop(heap)
+            if cur == sb:
+                break
+            g = best[cur]
+            if f - g > 1e-9 and f > g + np.hypot(sb[0] - cur[0], sb[1] - cur[1]) + 1e-6:
+                continue
+            cx, cz = cur
+            hc = h[cz, cx]
+            for dx, dz, d in steps:
+                nx, nz = cx + dx, cz + dz
+                if nx < 0 or nz < 0 or nx >= n or nz >= n or water[nz, nx]:
                     continue
-                ux, uz = (bx - ax) / seg, (bz - az) / seg
-                # At least two junctions per trunk segment even when the hubs
-                # landed close together: a fixed spacing starves short trunks,
-                # which is how the suburban preset ended up with 6 roads.
-                steps = max(2, int(seg // spacing))
-                for i in range(1, steps):
-                    t = seg * i / steps
-                    anchors.append((ax + ux * t, az + uz * t, -uz, ux))
+                slope = abs(float(h[nz, nx]) - float(hc)) / (d * cell)
+                ng = g + d * (1.0 + ROUTE_SLOPE_COST * slope)
+                nxt = (nx, nz)
+                if ng < best.get(nxt, float("inf")):
+                    best[nxt] = ng
+                    came[nxt] = cur
+                    heapq.heappush(heap, (ng + np.hypot(sb[0] - nx, sb[1] - nz), nxt))
+        if sb not in best:
+            return None
+        path = [sb]
+        while path[-1] != sa:
+            path.append(came[path[-1]])
+        path.reverse()
+        pts = _simplify(path, ROUTE_SIMPLIFY)
+        line = [self.to_world(cx, cz) for cx, cz in pts]
+        # Snap the ends onto the hubs themselves so streets and traders that
+        # anchor on the hub meet the road.
+        line[0], line[-1] = (int(a[0]), int(a[1])), (int(b[0]), int(b[1]))
+        return _polyline(line)
 
-        if not anchors:
-            return []
-        rng.shuffle(anchors)
-        made = []
-        for ax, az, px, pz in anchors[:count]:
-            # Branch on both sides: a T junction is two streets, not one, and it
-            # doubles the available kerb for free.
-            for sign in (1, -1):
-                length = rng.randint(map_size // 16, map_size // 7)
-                ex = max(-half + 8, min(half - 8, ax + sign * px * length))
-                ez = max(-half + 8, min(half - 8, az + sign * pz * length))
-                if np.hypot(ex - ax, ez - az) < 3 * ROAD_HALF_WIDTH:
-                    continue
-                line = _polyline([(ax, az), (ex, ez)])
-                roads.append(line)
-                made.append(line)
-        return made
+    def clip_to_land(self, line):
+        """
+        Splits a polyline wherever it crosses water, dropping the wet parts.
+        Returns a list of polylines (possibly empty).
+        """
+        pieces, cur = [], []
+        for (x0, z0), (x1, z1) in zip(line, line[1:]):
+            steps = max(2, int(np.hypot(x1 - x0, z1 - z0) / self.cell * 2) + 1)
+            for t in np.linspace(0.0, 1.0, steps):
+                x, z = x0 + (x1 - x0) * t, z0 + (z1 - z0) * t
+                if self.is_water(x, z):
+                    if len(cur) >= 2:
+                        pieces.append(_polyline(_simplify(cur, 0.5)))
+                    cur = []
+                else:
+                    if not cur or (int(x), int(z)) != cur[-1]:
+                        cur.append((x, z))
+        # Only the shoreline ends are new vertices. Keeping every sample
+        # turned each street into a chain of 4-block segments, which the lot
+        # pass walked one lot attempt per segment.
+        if len(cur) >= 2:
+            pieces.append(_polyline(_simplify(cur, 0.5)))
+        return [p for p in pieces if _length(p) >= 6 * ROAD_HALF_WIDTH]
 
-    if style_preset == PRESET_CHICAGO:
-        base = max(140, int(map_size / (10 * max(cities, 0.35))))
-        for g in range(-half + base, half - base + 1, base):
-            roads.append(_polyline([(g, -half + base), (g, half - base)]))
-            roads.append(_polyline([(-half + base, g), (half - base, g)]))
-        return roads
 
-    if style_preset == PRESET_MEGACITY:
-        # One dense core: concentric ring roads plus radial avenues.
-        step_r = max(120, int(map_size / (14 * max(cities, 0.35))))
-        for r in range(step_r, reach, step_r):
-            ring = [(r * np.cos(np.radians(a)), r * np.sin(np.radians(a)))
-                    for a in range(0, 361, 10)]
-            roads.append(_polyline(ring))
-        spokes = max(4, int(12 * max(cities, 0.35)))
-        for i in range(spokes):
-            t = np.radians(i * 360.0 / spokes)
-            roads.append(_polyline([(0, 0), (reach * np.cos(t), reach * np.sin(t))]))
-        return roads
+def _length(line):
+    return sum(float(np.hypot(b[0] - a[0], b[1] - a[1])) for a, b in zip(line, line[1:]))
 
-    base_hubs = {PRESET_STANDARD: 5, PRESET_MORIOH: 3, PRESET_WASTELAND: 8}.get(
-        style_preset, 5
-    )
-    hub_count = max(2, int(round(base_hubs * max(cities, 0.35))))
-    hubs = [(rng.randint(-reach, reach), rng.randint(-reach, reach))
-            for _ in range(hub_count)]
 
-    for i in range(len(hubs) - 1):
-        roads.append(_polyline([hubs[i], hubs[i + 1]]))
-    if len(hubs) > 2:
-        roads.append(_polyline([hubs[-1], hubs[0]]))
+def _simplify(points, tolerance):
+    """Douglas-Peucker on a list of (x, z)."""
+    if len(points) < 3:
+        return list(points)
+    (x0, z0), (x1, z1) = points[0], points[-1]
+    dx, dz = x1 - x0, z1 - z0
+    norm = np.hypot(dx, dz)
+    best, index = 0.0, 0
+    for i in range(1, len(points) - 1):
+        px, pz = points[i]
+        d = (abs(dx * (z0 - pz) - dz * (x0 - px)) / norm if norm
+             else np.hypot(px - x0, pz - z0))
+        if d > best:
+            best, index = d, i
+    if best <= tolerance:
+        return [points[0], points[-1]]
+    left = _simplify(points[:index + 1], tolerance)
+    right = _simplify(points[index:], tolerance)
+    return left[:-1] + right
 
-    # Through roads alone cannot host a city. Side streets branching off them are
-    # what give the packer enough kerb to fill.
-    per_hub = {PRESET_MORIOH: 8, PRESET_WASTELAND: 4}.get(style_preset, 6)
-    count = max(0, int(round(per_hub * towns * len(hubs))))
-    spacing = max(120, map_size // 24)
-    streets = branch_streets(list(roads), count, spacing)
 
-    if style_preset == PRESET_MORIOH and streets and towns > 0:
-        # Suburbs are mostly cul-de-sacs hanging off other side streets, so give
-        # the residential preset a second level of sprawl.
-        branch_streets(streets, max(4, count // 2), spacing)
+def build_road_network(map_size, style_preset, rng, city_density=2, town_density=2,
+                       water_mask=None, height_array=None, plan=None):
+    """
+    Lays out every settlement of the plan (towns.TownPlan; derived from the
+    style preset and the Cities/Towns dropdowns when not given) and joins
+    them with highways. Returns a RoadNetwork: highways first, then every
+    settlement's streets, with the layouts in .settlements.
 
+    With a water mask and heightmap, settlements pick flat dry ground, drop
+    blocks that are wet or steep, and highways are routed around water, up
+    gentle slopes, and around the towns they do not serve. Without them (the
+    wizard's live estimate) the map is treated as flat dry land.
+    """
+    plan = plan or towns.plan_for_preset(style_preset, map_size, city_density, town_density)
+    terrain = _Terrain(map_size, water_mask, height_array)
+    settlements = towns.lay_out(rng, plan, map_size, terrain)
+
+    # Highways may not cut across a town they are not joining.
+    avoid = np.zeros_like(terrain.water)
+    for st in settlements:
+        for b in st.blocks:
+            c0 = terrain.to_cell(b.x0, b.z0)
+            c1 = terrain.to_cell(b.x1, b.z1)
+            avoid[c0[1]:c1[1] + 1, c0[0]:c1[0] + 1] = True
+
+    highways = []
+    for i, j in towns.highway_links(settlements):
+        a = towns.gateway(settlements[i], settlements[j].centre)
+        b = towns.gateway(settlements[j], settlements[i].centre)
+        line = terrain.route(a, b, avoid=avoid)
+        if line is None:
+            highways.extend(terrain.clip_to_land(_polyline([a, b])))
+        else:
+            highways.append(line)
+
+    roads = RoadNetwork(highways)
+    widths = [TRUNK_HALF_WIDTH] * len(highways)
+    for st in settlements:
+        for street in st.streets:
+            for piece in terrain.clip_to_land(_polyline(street)):
+                roads.append(piece)
+                widths.append(st.kind.street_half_width)
+    roads.trunk_count = len(highways)
+    roads.half_widths = widths
+    roads.hubs = tuple(st.centre for st in settlements) or ((0, 0),)
+    roads.settlements = tuple(settlements)
     return roads
 
 
-def stamp_roads(grid, roads, half_width=ROAD_HALF_WIDTH):
-    for line in roads:
-        for (x0, z0), (x1, z1) in zip(line, line[1:]):
-            steps = max(2, int(np.hypot(x1 - x0, z1 - z0)))
-            for sx, sz in zip(np.linspace(x0, x1, steps), np.linspace(z0, z1, steps)):
-                grid.place(sx - half_width, sz - half_width, half_width * 2, half_width * 2)
+def _road_half_width(roads, index):
+    return roads.half_width(index) if isinstance(roads, RoadNetwork) else ROAD_HALF_WIDTH
+
+
+def stamp_roads(grid, roads, half_width=None):
+    """
+    Marks every road surface in the occupancy grid, each [c - hw, c + hw)
+    either side of its centreline. Rasterised in one pass with PIL: a Python
+    loop over every block of road took seconds per city at 16384.
+    """
+    from PIL import Image, ImageDraw
+    size = grid.size
+    half = size // 2
+    img = Image.new("L", (size, size), 0)
+    draw = ImageDraw.Draw(img)
+    for i, line in enumerate(roads):
+        hw = half_width if half_width is not None else _road_half_width(roads, i)
+        pts = [(x + half, z + half) for x, z in line]
+        for (x0, z0), (x1, z1) in zip(pts, pts[1:]):
+            if x0 == x1 or z0 == z1:
+                draw.rectangle([min(x0, x1) - hw, min(z0, z1) - hw,
+                                max(x0, x1) + hw - 1, max(z0, z1) + hw - 1], fill=255)
+            else:
+                draw.line([(x0, z0), (x1, z1)], fill=255, width=int(2 * hw * 1.42) + 1)
+        for x, z in pts:
+            draw.rectangle([x - hw, z - hw, x + hw - 1, z + hw - 1], fill=255)
+    grid.grid |= np.asarray(img) > 0
+
+
+def _limit_grade(prof, step):
+    """
+    Caps the slope of a profile at `step` per sample. A forward pass lets the
+    profile rise or fall at most `step` from the sample before it, a backward
+    pass does the same from the far end, and the mean of the two -- each of
+    which obeys the cap -- obeys it too without favouring either direction.
+    """
+    fwd = prof.copy()
+    for i in range(1, len(fwd)):
+        fwd[i] = min(max(fwd[i], fwd[i - 1] - step), fwd[i - 1] + step)
+    bwd = prof.copy()
+    for i in range(len(bwd) - 2, -1, -1):
+        bwd[i] = min(max(bwd[i], bwd[i + 1] - step), bwd[i + 1] + step)
+    return (fwd + bwd) * 0.5
+
+
+def settle_roads(height, roads, frozen=None):
+    """
+    Smooths the terrain under every road.
+
+    The height along each polyline is sampled block by block, run through a
+    moving average and capped at MAX_ROAD_GRADE, then the road surface is set
+    to that profile and the ground either side blended out to it, so a road
+    climbs a hill as a graded cut rather than a ribbon of asphalt painted over
+    every bump. Highways are done first so the streets that branch off them
+    start at the highway's level.
+
+    Each cell takes the profile interpolated at its own position along the
+    road. Looking it up by truncated index turned the smooth profile back into
+    a staircase: the profile measured 0.012 blocks of roughness, the road
+    written from it 0.17.
+
+    frozen, a bool [z, x] array, marks cells that must not change (lakes and
+    their rims).
+    """
+    size = height.shape[0]
+    half = size // 2
+    win = ROAD_PROFILE_WINDOW
+    for i, line in enumerate(roads):
+        if len(line) < 2:
+            continue
+        hw = _road_half_width(roads, i)
+        # Cumulative profile along the polyline at one-block spacing.
+        seg_len = [float(np.hypot(b[0] - a[0], b[1] - a[1])) for a, b in zip(line, line[1:])]
+        total = sum(seg_len)
+        if total < 2:
+            continue
+        n = int(total) + 1
+        ts = np.linspace(0.0, total, n)
+        prof = np.empty(n, dtype=np.float32)
+        acc = 0.0
+        j = 0
+        for (x0, z0), (x1, z1), L in zip(line, line[1:], seg_len):
+            while j < n and ts[j] <= acc + L + 1e-6:
+                f = (ts[j] - acc) / L if L else 0.0
+                x = min(size - 1, max(0, int(x0 + (x1 - x0) * f) + half))
+                z = min(size - 1, max(0, int(z0 + (z1 - z0) * f) + half))
+                prof[j] = height[z, x]
+                j += 1
+            acc += L
+        while j < n:
+            prof[j] = prof[j - 1] if j else 0.0
+            j += 1
+        ground = prof.copy()
+        if n > win:
+            pad = np.pad(prof, win // 2, mode="edge")
+            kernel = np.ones(win, dtype=np.float32) / win
+            prof = np.convolve(pad, kernel, mode="same")[win // 2:win // 2 + n]
+        spacing = total / (n - 1) if n > 1 else 1.0
+        prof = _limit_grade(prof.astype(np.float64),
+                            MAX_ROAD_GRADE * DTM_UNITS_PER_BLOCK * spacing)
+        # Each cell is pulled as hard as the strongest segment pulls it (the
+        # smallest blend weight), toward the average of every segment's
+        # target weighted by how hard each pulls, and the road is written
+        # once. Blending segment after segment compounded wherever skirts
+        # overlapped and squeezed them into a step; taking only the strongest
+        # segment's target jumped 3 blocks on the outside of every bend, where
+        # neighbouring cells are nearest to different segments.
+        tiles = {}
+        T = ROAD_TILE
+        acc = 0.0
+        for (x0, z0), (x1, z1), L in zip(line, line[1:], seg_len):
+            if L < 1:
+                acc += L
+                continue
+            # The skirt widens with the cut or fill it has to hide, at the same
+            # run per block as a lot's skirt. A fixed three half-widths blended
+            # a 34-block cut out over 10 blocks: a 7.5-block cliff.
+            i0 = int(np.searchsorted(ts, acc))
+            i1 = max(i0 + 1, int(np.searchsorted(ts, acc + L, side="right")))
+            dev = float(np.abs(prof[i0:i1] - ground[i0:i1]).max())
+            reach = int(min(hw + SKIRT_MAX, max(
+                hw * ROAD_SKIRT_HALF_WIDTHS,
+                hw + dev / DTM_UNITS_PER_BLOCK * SKIRT_RUN_PER_BLOCK)))
+            bx0 = max(0, int(min(x0, x1)) + half - reach)
+            bx1 = min(size, int(max(x0, x1)) + half + reach + 1)
+            bz0 = max(0, int(min(z0, z1)) + half - reach)
+            bz1 = min(size, int(max(z0, z1)) + half + reach + 1)
+            ux, uz = (x1 - x0) / L, (z1 - z0) / L
+            for tz in range(bz0 // T, (bz1 - 1) // T + 1):
+                for tx in range(bx0 // T, (bx1 - 1) // T + 1):
+                    # Skip tiles the capsule cannot reach: a long diagonal
+                    # segment's bounding box is mostly far from the segment.
+                    cx, cz = tx * T + T / 2 - half - x0, tz * T + T / 2 - half - z0
+                    ct = min(max(cx * ux + cz * uz, 0.0), L)
+                    if np.hypot(cx - ct * ux, cz - ct * uz) > reach + T * 0.71:
+                        continue
+                    cz0, cz1 = max(bz0, tz * T), min(bz1, tz * T + T)
+                    cx0, cx1 = max(bx0, tx * T), min(bx1, tx * T + T)
+                    xs = np.arange(cx0, cx1, dtype=np.float32) - half - x0
+                    zs = np.arange(cz0, cz1, dtype=np.float32) - half - z0
+                    # Distance to the nearest point ON the segment, so its
+                    # influence is a capsule. A strip (0 <= t <= L) stopped
+                    # dead at the segment's ends and left every dead end and
+                    # the outside of every bend as a cut face.
+                    t = np.clip(xs[None, :] * ux + zs[:, None] * uz, 0.0, L)
+                    d = np.hypot(xs[None, :] - t * ux, zs[:, None] - t * uz)
+                    w = np.clip((d - hw) / float(reach - hw), 0.0, 1.0)
+                    if w.min() >= 1.0:
+                        continue
+                    w = w * w * (3.0 - 2.0 * w)
+                    tile = tiles.get((tz, tx))
+                    if tile is None:
+                        tile = tiles[(tz, tx)] = (np.ones((T, T), dtype=np.float32),
+                                                  np.zeros((T, T), dtype=np.float64),
+                                                  np.zeros((T, T), dtype=np.float64))
+                    best_w, sum_k, sum_kt = tile
+                    sub = (slice(cz0 - tz * T, cz1 - tz * T),
+                           slice(cx0 - tx * T, cx1 - tx * T))
+                    k = (1.0 - w) ** 2
+                    best_w[sub] = np.minimum(best_w[sub], w)
+                    sum_k[sub] += k
+                    sum_kt[sub] += k * np.interp(acc + t, ts, prof)
+            acc += L
+
+        for (tz, tx), (best_w, sum_k, sum_kt) in tiles.items():
+            z0_, x0_ = tz * T, tx * T
+            z1_, x1_ = min(size, z0_ + T), min(size, x0_ + T)
+            best_w = best_w[:z1_ - z0_, :x1_ - x0_]
+            sum_k = sum_k[:z1_ - z0_, :x1_ - x0_]
+            best_t = (sum_kt[:z1_ - z0_, :x1_ - x0_] / np.maximum(sum_k, 1e-12)).astype(np.float32)
+            touch = best_w < 1.0
+            if frozen is not None:
+                touch &= ~frozen[z0_:z1_, x0_:x1_]
+            if not touch.any():
+                continue
+            block = height[z0_:z1_, x0_:x1_]
+            blended = best_t + (block.astype(np.float32) - best_t) * best_w
+            block[touch] = np.clip(np.rint(blended[touch]), 0, 65535).astype(np.uint16)
+
+# Settlement ground is eased into a surface no steeper than this (blocks per
+# block) before anything is built, so neighbouring lots a gap apart settle
+# within a block of each other. Levelling each lot on its own left 5-block
+# cliffs in the 1-2 block strips between packed lots on a hillside.
+TOWN_MAX_SLOPE = 1.0 / 48
+# The eased surface is built on a coarse grid (blocks per cell) from the
+# terrain averaged over this radius, and blended back to natural ground over
+# this many blocks outside the town.
+TOWN_CELL = 8
+TOWN_BLUR = 48
+TOWN_SKIRT = 64
+# Lakes and this much of their shore keep their natural ground.
+TOWN_SHORE_KEEP = 4
+
+
+def _box_blur(a, r):
+    """Mean over a (2r+1)^2 window, edges clamped, via summed-area tables."""
+    if r <= 0:
+        return a.copy()
+    p = np.pad(a, r, mode="edge").astype(np.float64)
+    c = p.cumsum(0).cumsum(1)
+    c = np.pad(c, ((1, 0), (1, 0)))
+    k = 2 * r + 1
+    n, m = a.shape
+    return ((c[k:k + n, k:k + m] - c[:n, k:k + m] - c[k:k + n, :m] + c[:n, :m])
+            / (k * k)).astype(np.float32)
+
+
+def _sweep(a, step, op):
+    """Min-plus (op=np.minimum, +step) or max-minus (op=np.maximum, -step)
+    sweeps along both axes: the L1 envelope of a with slope `step`."""
+    out = a.copy()
+    for axis in (1, 0):
+        v = np.moveaxis(out, axis, 0)
+        for i in range(1, v.shape[0]):
+            v[i] = op(v[i], v[i - 1] + step)
+        for i in range(v.shape[0] - 2, -1, -1):
+            v[i] = op(v[i], v[i + 1] + step)
+    return out
+
+
+def _lipschitz(a, g):
+    """Nearest-ish surface to a whose slope never exceeds g per cell: the
+    mean of its upper and lower g-envelopes, each of which obeys g."""
+    return (_sweep(a, g, np.minimum) + _sweep(a, -g, np.maximum)) * 0.5
+
+
+def _upsample_rows(coarse, cell, rows, cols):
+    """Bilinear sample of a coarse grid (cell blocks per sample, sample k at
+    block k*cell + cell/2) at full-resolution rows x cols."""
+    def axis_weights(n_full, n_coarse):
+        f = (np.arange(n_full) + 0.5) / cell - 0.5
+        f = np.clip(f, 0, n_coarse - 1)
+        i0 = np.floor(f).astype(np.int32)
+        i1 = np.minimum(i0 + 1, n_coarse - 1)
+        return i0, i1, (f - i0).astype(np.float32)
+    ci0, ci1, ct = axis_weights(cols, coarse.shape[1])
+    ri0, ri1, rt = axis_weights(rows, coarse.shape[0])
+    by_col = coarse[:, ci0] * (1 - ct) + coarse[:, ci1] * ct
+    return by_col, ri0, ri1, rt
+
+
+def flatten_settlements(height, settlements, frozen=None):
+    """
+    Eases the ground under every settlement into a gently sloping surface
+    before streets and lots are graded, the way the game's own generator
+    levels its town tiles. Inside the town the terrain becomes the heavily
+    averaged ground, limited to TOWN_MAX_SLOPE; outside it blends back to
+    natural terrain over TOWN_SKIRT blocks. Lakes and their shores are
+    untouched.
+    """
+    size = height.shape[0]
+    half = size // 2
+    c = TOWN_CELL
+    for st in settlements:
+        if not st.blocks:
+            continue
+        inset = st.kind.street_half_width + towns.KERB
+        pad = inset + TOWN_SKIRT + TOWN_BLUR
+        x0 = max(0, (min(b.x0 for b in st.blocks) + half - pad) // c * c)
+        z0 = max(0, (min(b.z0 for b in st.blocks) + half - pad) // c * c)
+        x1 = min(size, -(-(max(b.x1 for b in st.blocks) + half + pad) // c) * c)
+        z1 = min(size, -(-(max(b.z1 for b in st.blocks) + half + pad) // c) * c)
+        nx, nz = (x1 - x0) // c, (z1 - z0) // c
+        if nx < 2 or nz < 2:
+            continue
+        natural = height[z0:z0 + nz * c, x0:x0 + nx * c]
+        coarse = natural.reshape(nz, c, nx, c).mean(axis=(1, 3), dtype=np.float32)
+
+        town = np.zeros((nz, nx), dtype=bool)
+        for b in st.blocks:
+            bx0 = (b.x0 + half - inset - x0) // c
+            bz0 = (b.z0 + half - inset - z0) // c
+            bx1 = -(-(b.x1 + half + inset - x0) // c)
+            bz1 = -(-(b.z1 + half + inset - z0) // c)
+            town[max(0, bz0):bz1, max(0, bx0):bx1] = True
+
+        surface = _lipschitz(_box_blur(coarse, max(1, TOWN_BLUR // c)),
+                             TOWN_MAX_SLOPE * DTM_UNITS_PER_BLOCK * c)
+        dist = np.where(town, 0.0, np.inf).astype(np.float32)
+        dist = _sweep(dist, float(c), np.minimum)
+        w = np.clip(dist / TOWN_SKIRT, 0.0, 1.0)
+        w = (w * w * (3.0 - 2.0 * w)).astype(np.float32)
+        if not (w < 1).any():
+            continue
+
+        keep = None
+        if frozen is not None:
+            keep = frozen[z0:z0 + nz * c, x0:x0 + nx * c]
+            if keep.any():
+                for _ in range(TOWN_SHORE_KEEP):
+                    keep = map_generator._dilate8(keep)
+            else:
+                keep = None
+
+        s_cols, ri0, ri1, rt = _upsample_rows(surface, c, nz * c, nx * c)
+        w_cols, _, _, _ = _upsample_rows(w, c, nz * c, nx * c)
+        for r0 in range(0, nz * c, 512):
+            r1 = min(nz * c, r0 + 512)
+            sl = slice(r0, r1)
+            t = rt[sl, None]
+            surf = s_cols[ri0[sl]] * (1 - t) + s_cols[ri1[sl]] * t
+            ww = w_cols[ri0[sl]] * (1 - t) + w_cols[ri1[sl]] * t
+            nat = natural[sl].astype(np.float32)
+            new = surf + (nat - surf) * ww
+            if keep is not None:
+                new = np.where(keep[sl], nat, new)
+            natural[sl] = np.clip(np.rint(new), 0, 65535).astype(np.uint16)
 
 
 def _segments(roads):
@@ -202,23 +679,117 @@ def _segments(roads):
                 yield a, b
 
 
-def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_preset=0,
-                target_pois=1500, water_mask=None, seed=None,
-                city_density=2, town_density=2, wilderness_pois=None,
-                road_sink=None):
+def settle_terrain(height, lots, fixed_extra=None, frozen=None):
     """
-    Places POIs into lots along the road network and writes prefabs.xml.
+    Flattens the terrain under every lot and returns each lot's decoration y.
 
-    Replaces the previous random-dart approach, which picked a random road pixel
-    and a random POI 15000 times and kept whatever stuck. That succeeded 2/1500
-    times on the Morioh preset and 46/1500 on Wasteland while reporting
-    "Successfully packed". This walks each road with a cursor instead, placing
-    lots front-to-back down both kerbs and advancing by the lot it just filled,
-    so a rejected candidate costs one slot rather than one of a fixed attempt
-    budget.
+    lots is a list of (x, z, size_x, size_z) in world coordinates; height is the
+    uint16 [z, x] terrain and is modified in place. Each lot is levelled to the
+    block its median ground sits on, the ring around it is blended out over a
+    run proportional to the step it would otherwise leave, and the returned y
+    is that level plus one -- the convention every shipped world follows.
+
+    Skirts are blended first and footprints stamped last, so a neighbour's
+    skirt can never tilt a lot that has already been levelled.
+
+    fixed_extra marks cells the gap-ramping may not move (road surfaces);
+    frozen marks cells nothing here may move (lakes and their rims).
+    """
+    size = height.shape[0]
+    half = size // 2
+    levels = []
+    for x, z, fx, fz in lots:
+        gx, gz = x + half, z + half
+        patch = height[gz:gz + fz, gx:gx + fx]
+        ground = int(np.median(patch)) // DTM_UNITS_PER_BLOCK if patch.size else 0
+        levels.append(ground)
+
+    for (x, z, fx, fz), ground in zip(lots, levels):
+        level = ground * DTM_UNITS_PER_BLOCK + GROUND_FRACTION
+        gx, gz = x + half, z + half
+        patch = height[gz:gz + fz, gx:gx + fx]
+        if patch.size == 0:
+            continue
+        step = max(abs(int(patch.max()) - level), abs(int(patch.min()) - level))
+        run = int(min(SKIRT_MAX, max(SKIRT_MIN,
+                                     step / DTM_UNITS_PER_BLOCK * SKIRT_RUN_PER_BLOCK)))
+        x0, x1 = max(0, gx - run), min(size, gx + fx + run)
+        z0, z1 = max(0, gz - run), min(size, gz + fz + run)
+        if x0 >= x1 or z0 >= z1:
+            continue
+        window = height[z0:z1, x0:x1].astype(np.float32)
+        xs = np.arange(x0, x1)
+        zs = np.arange(z0, z1)
+        # Chebyshev distance from each cell to the lot rectangle: 0 inside.
+        dx = np.maximum(np.maximum(gx - xs, xs - (gx + fx - 1)), 0)
+        dz = np.maximum(np.maximum(gz - zs, zs - (gz + fz - 1)), 0)
+        d = np.maximum(dx[None, :], dz[:, None]).astype(np.float32)
+        t = np.clip(d / float(run), 0.0, 1.0)
+        t = t * t * (3.0 - 2.0 * t)   # smoothstep: no crease at either end
+        blended = np.clip(np.rint(level + (window - level) * t), 0, 65535)
+        if frozen is not None:
+            blended = np.where(frozen[z0:z1, x0:x1], window, blended)
+        height[z0:z1, x0:x1] = blended.astype(np.uint16)
+
+    fixed = (fixed_extra.copy() if fixed_extra is not None
+             else np.zeros(height.shape, dtype=bool))
+    if frozen is not None:
+        fixed |= frozen
+    for (x, z, fx, fz), ground in zip(lots, levels):
+        gx, gz = x + half, z + half
+        height[gz:gz + fz, gx:gx + fx] = ground * DTM_UNITS_PER_BLOCK + GROUND_FRACTION
+        fixed[gz:gz + fz, gx:gx + fx] = True
+
+    # Ramp the gaps. Lots are fixed; everything else near a lot drifts toward
+    # the average of its four neighbours, which converges on a straight ramp
+    # between two lots at different levels and leaves already-smooth ground
+    # alone.
+    m = RELAX_MARGIN
+    for x, z, fx, fz in lots:
+        gx, gz = x + half, z + half
+        x0, x1 = max(0, gx - m), min(size, gx + fx + m)
+        z0, z1 = max(0, gz - m), min(size, gz + fz + m)
+        if x1 - x0 < 3 or z1 - z0 < 3:
+            continue
+        win = height[z0:z1, x0:x1].astype(np.float32)
+        keep = fixed[z0:z1, x0:x1][1:-1, 1:-1]
+        for _ in range(RELAX_ITERATIONS):
+            avg = (win[:-2, 1:-1] + win[2:, 1:-1] + win[1:-1, :-2] + win[1:-1, 2:]) * 0.25
+            win[1:-1, 1:-1] = np.where(keep, win[1:-1, 1:-1], avg)
+        height[z0:z1, x0:x1] = np.clip(np.rint(win), 0, 65535).astype(np.uint16)
+
+    return [ground + 1 for ground in levels]
+
+
+def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_preset=0,
+                target_pois=None, water_mask=None, seed=None,
+                city_density=2, town_density=2, wilderness_pois=None,
+                road_sink=None, height_array=None, plan=None):
+    """
+    Lays out the settlements, fills them with buildings, scatters the
+    wilderness, and writes prefabs.xml.
+
+    plan is a towns.TownPlan: settlement counts, sizes and densities per tier
+    and the wilderness density. Without one it is derived from style_preset
+    and the Cities/Towns dropdown indices. target_pois, if given, caps the
+    number of town buildings; settlements are filled largest first and
+    centre-out, so a cap leaves compact towns rather than scattered ones.
+
+    height_array is the uint16 [z, x] terrain (the dtm.raw contents). It is
+    REQUIRED for a world that works: each decoration's y is the ground level
+    under its lot, and the terrain under every lot is flattened in place to
+    that level, exactly as the game's own generator does. Without it every
+    building is written at y=0 -- bedrock -- and lies buried under the terrain
+    with only the tallest towers poking out.
 
     water_mask, if given, is a boolean [z, x] array marking tiles a POI must not
-    be placed on.
+    be placed on. With a heightmap it is also treated as lakes already carved
+    (map_generator.carve_water): the lake and its one-cell rim are never
+    regraded, because a rim lowered below the surface lets the flood escape
+    and a bed raised above it leaves dry ground in the lake.
+
+    road_sink, if given, receives the road polylines; a RoadNetwork sink also
+    receives which are highways and how wide each is, for the splat map.
     """
     start = time.time()
     rng = random.Random(seed)
@@ -234,50 +805,45 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
             f"{poi_db_path} contains no POIs with a usable footprint. "
             f"Rebuild it with poi_parser.build_poi_database()."
         )
+    plan = plan or towns.plan_for_preset(style_preset, map_size, city_density, town_density)
 
-    style_filters = {
-        PRESET_MORIOH: lambda p: any(t in p.get("tags", []) for t in
-                                     ("residential", "commercial", "countryresidential",
-                                      "countrytown", "rural")),
-        PRESET_MEGACITY: lambda p: not any(t in p.get("tags", []) for t in
-                                           ("rural", "wilderness", "countryresidential")),
-        PRESET_WASTELAND: lambda p: any(t in p.get("tags", []) for t in
-                                        ("industrial", "wasteland", "military",
-                                         "ruin", "remnant", "downtown")),
-    }
-    pool = valid
-    if style_preset in style_filters:
-        filtered = [p for p in valid if style_filters[style_preset](p)]
-        if filtered:
-            pool = filtered
-        else:
-            print(f"[Hydrogen2026] WARNING: preset {style_preset} matched no POIs; "
-                  f"falling back to the full pool of {len(valid)}.")
+    def is_trader(p):
+        return "trader" in p.get("tags", []) or "trader" in p["name"].lower()
 
-    trader_names = {id(p) for p in pool
-                    if "trader" in p.get("tags", []) or "trader" in p["name"].lower()}
-    traders = [p for p in pool if id(p) in trader_names]
-    regular = [p for p in pool if id(p) not in trader_names]
-    if not regular:
-        regular = pool
-
-    print(f"[Hydrogen2026] Packing {map_size}x{map_size}, preset {style_preset}, "
-          f"pool {len(pool)} POIs ({len(traders)} traders).")
+    traders = [p for p in valid if is_trader(p)]
+    regular = [p for p in valid if not is_trader(p)] or valid
+    uses = {}
+    trader_pool = towns.Pool(traders, uses)
 
     if wilderness_pois is None:
-        wilderness_pois = int(WILDERNESS_PER_MBLOCK * (map_size ** 2) / 1e6)
+        wilderness_pois = int(plan.wilderness * (map_size ** 2) / 1e6)
 
     grid = OccupancyGrid(map_size)
-    roads = build_road_network(map_size, style_preset, rng,
-                               city_density=city_density,
-                               town_density=town_density)
+    roads = build_road_network(map_size, style_preset, rng, water_mask=water_mask,
+                               height_array=height_array, plan=plan)
     stamp_roads(grid, roads)
+    frozen = None
+    if height_array is not None and water_mask is not None and water_mask.any():
+        frozen = map_generator._dilate8(water_mask)
+    if height_array is not None:
+        flatten_settlements(height_array, roads.settlements, frozen=frozen)
+        settle_roads(height_array, roads, frozen=frozen)
+        # Roads keep their graded surface when the lots beside them are
+        # levelled; only the ground between is free to ramp.
+        road_cells = grid.grid.copy()
+    else:
+        road_cells = None
     if road_sink is not None:
-        # Hand the polylines back so the overview render can draw the street
-        # network; nothing else needs them.
+        # Hand the polylines back so the overview and splat maps can draw the
+        # street network; nothing else needs them.
         road_sink.extend(roads)
-    seg_count = sum(1 for _ in _segments(roads))
-    print(f"[Hydrogen2026] Road network: {len(roads)} polylines, {seg_count} segments.")
+        if isinstance(road_sink, RoadNetwork):
+            road_sink.adopt(roads)
+    settlements = roads.settlements
+    print(f"[Hydrogen2026] Laid out {len(settlements)} settlements "
+          f"({', '.join(f'{n} {k}' for k, n in _count_kinds(settlements))}), "
+          f"{sum(len(s.blocks) for s in settlements)} blocks, "
+          f"{roads.trunk_count} highways, {len(roads) - roads.trunk_count} streets.")
 
     half = map_size // 2
 
@@ -290,95 +856,57 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
         fx, fz = int(fx), int(fz)
         if gx < 0 or gz < 0 or gx + fx > map_size or gz + fz > map_size:
             return True
-        return bool(water_mask[gz:gz + fz, gx:gx + fx].any())
+        g = LAKE_SHORE_GAP
+        return bool(water_mask[max(0, gz - g):gz + fz + g,
+                               max(0, gx - g):gx + fx + g].any())
+
+    if height_array is None:
+        print("[Hydrogen2026] WARNING: packing without a heightmap; every "
+              "prefab will be written at y=0 and the world will not be playable.")
+
+    def blocked_by_terrain(poi, x, z, fx, fz):
+        if height_array is None:
+            return False
+        gx, gz = int(x) + half, int(z) + half
+        patch = height_array[gz:gz + fz, gx:gx + fx]
+        if patch.size == 0:
+            return True
+        lo, hi = int(patch.min()), int(patch.max())
+        if (hi - lo) > MAX_LOT_SLOPE_BLOCKS * DTM_UNITS_PER_BLOCK:
+            return True
+        ground = int(np.median(patch)) // DTM_UNITS_PER_BLOCK
+        roof = ground + 1 + poi.get("y_offset", 0) + poi.get("size_y", 0)
+        return roof > WORLD_HEIGHT
 
     placed = []
+    c = towns.CLEARANCE
 
     def try_place(poi, x, z, rot):
+        x, z = int(x), int(z)
         fx, fz = footprint(poi, rot)
-        if not grid.can_place(x, z, fx, fz):
+        if not grid.can_place(x - c, z - c, fx + 2 * c, fz + 2 * c):
             return False
         if blocked_by_water(x, z, fx, fz):
             return False
+        if blocked_by_terrain(poi, x, z, fx, fz):
+            return False
         grid.place(x, z, fx, fz)
-        placed.append((poi["name"], int(x), int(z), rot))
+        placed.append((poi["name"], x, z, rot, fx, fz))
         return True
 
-    # --- Trader pass: one per road polyline start, near the network ---
-    if traders:
-        for line in roads[:8]:
-            hx, hz = line[0]
-            trader = rng.choice(traders)
-            for _ in range(60):
-                rot = rng.randint(0, 3)
-                fx, fz = footprint(trader, rot)
-                tx = hx + rng.randint(-250, 250)
-                tz = hz + rng.randint(-250, 250)
-                if try_place(trader, tx, tz, rot):
-                    break
-
-    # --- Lot pass: walk each road segment, filling both kerbs ---
-    rejected = 0
-    # Shuffle the segment order. Walking segments in generation order means a
-    # target reached part-way leaves the network visibly half-built: the Chicago
-    # grid filled its top-left densely and left the right side with horizontal
-    # streets only. Randomising the order spreads any shortfall evenly instead
-    # of concentrating it in one corner.
-    ordered = list(_segments(roads))
-    rng.shuffle(ordered)
-    for (x0, z0), (x1, z1) in ordered:
-        if len(placed) >= target_pois:
+    # --- Towns: every settlement, largest first ---
+    for st in settlements:
+        budget = None if target_pois is None else target_pois - len(placed)
+        if budget is not None and budget <= 0:
             break
-        dx, dz = x1 - x0, z1 - z0
-        length = float(np.hypot(dx, dz))
-        if length < 1:
-            continue
-        ux, uz = dx / length, dz / length
-        # True perpendicular. Roads between hubs are diagonal, and offsetting a
-        # lot by an axis-aligned distance puts it inside the road band: the road
-        # is stamped as axis-aligned squares, whose half-extent along a 45-degree
-        # perpendicular is ROAD_HALF_WIDTH * sqrt(2), not ROAD_HALF_WIDTH.
-        px, pz = -uz, ux
-        kerb = ROAD_HALF_WIDTH * (abs(px) + abs(pz))
-        x_dominant = abs(dx) >= abs(dz)
-
-        for side in (+1, -1):
-            cursor = 0.0
-            guard = 0
-            while cursor < length and len(placed) < target_pois:
-                guard += 1
-                if guard > 4000:
-                    break
-                poi = rng.choice(regular)
-                # Face the building toward the kerb it sits on.
-                if x_dominant:
-                    rot = 0 if side > 0 else 2
-                else:
-                    rot = 1 if side > 0 else 3
-                fx, fz = footprint(poi, rot)
-
-                # Extent of an axis-aligned fx*fz box measured along an arbitrary
-                # unit direction, used both to clear the kerb and to advance.
-                depth = abs(px) * fx + abs(pz) * fz
-                along = abs(ux) * fx + abs(uz) * fz
-
-                cx = x0 + ux * cursor
-                cz = z0 + uz * cursor
-                dist = kerb + depth / 2.0 + 1.0
-                lot_x = cx + side * px * dist - fx / 2.0
-                lot_z = cz + side * pz * dist - fz / 2.0
-
-                if try_place(poi, lot_x, lot_z, rot):
-                    cursor += along + LOT_GAP
-                else:
-                    rejected += 1
-                    cursor += max(8.0, along / 2.0)
+        pools = towns.district_pools(regular, st.kind, uses, plan.tags)
+        towns.fill_settlement(rng, st, pools, try_place, traders=trader_pool, budget=budget)
+    in_town = len(placed)
 
     # --- Wilderness pass ---
-    # Road-side lots alone leave a dead ring around every map: measured p95
-    # radial spread was 0.72 against 0.98 in Pregen08k01 and New-York-Undead-III,
-    # both of which carry POIs right out to the edge. Real maps scatter
-    # wilderness POIs across everything the road network does not reach.
+    # Town lots alone leave a dead ring around every map: measured p95 radial
+    # spread was 0.72 against 0.98 in Pregen08k01 and New-York-Undead-III,
+    # both of which carry POIs right out to the edge.
     wilderness = [p for p in valid
                   if any(t in p.get("tags", []) for t in WILDERNESS_TAGS)]
     if not wilderness:
@@ -401,35 +929,31 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
                 continue
             if try_place(poi, x, z, rot):
                 scattered += 1
-        print(f"[Hydrogen2026] Wilderness pass placed {scattered} POIs.")
+
+    if height_array is not None:
+        levels = settle_terrain(
+            height_array, [(x, z, fx, fz) for _, x, z, _, fx, fz in placed],
+            fixed_extra=road_cells, frozen=frozen)
+    else:
+        levels = [0] * len(placed)
 
     with open(out_path, "w") as xml:
         xml.write('<?xml version="1.0" encoding="UTF-8"?>\n')
         xml.write("<prefabs>\n")
-        for name, x, z, rot in placed:
+        for (name, x, z, rot, _, _), y in zip(placed, levels):
             xml.write(f'  <decoration type="model" name="{name}" '
-                      f'position="{x},0,{z}" rotation="{rot}" y_is_groundlevel="true" />\n')
+                      f'position="{x},{y},{z}" rotation="{rot}" y_is_groundlevel="true" />\n')
         xml.write("</prefabs>\n")
 
-    # Report against what the road network can physically hold, not a constant.
-    # "placed 256/1500" is not a failure if the chosen preset only laid down
-    # enough kerb for 300 lots -- but it IS a failure if it laid down enough for
-    # 1200. Capacity is total kerb length (both sides) over mean lot pitch.
-    total_road = sum(float(np.hypot(b[0] - a[0], b[1] - a[1]))
-                     for a, b in _segments(roads))
-    mean_extent = float(np.mean([(p["size_x"] + p["size_z"]) / 2.0 for p in regular]))
-    capacity = int(2.0 * total_road / (mean_extent + LOT_GAP)) if mean_extent else 0
-    reachable = max(1, min(target_pois, capacity))
-    fill = 100.0 * len(placed) / reachable
-
-    verdict = "OK" if fill >= 70 else "SHORT"
-    print(f"[Hydrogen2026] {verdict}: placed {len(placed)} POIs "
-          f"({fill:.0f}% of the {reachable} this road network can hold; "
-          f"target was {target_pois}; {rejected} lots rejected) "
-          f"in {time.time() - start:.2f}s.")
-    if capacity < target_pois:
-        print(f"[Hydrogen2026] Note: {len(roads)} roads over {total_road:.0f} blocks "
-              f"caps this map at ~{capacity} lots. Raise Cities/Towns, enlarge the "
-              f"map, or pick a denser preset to reach {target_pois}.")
-
+    mblocks = map_size * map_size / 1e6
+    print(f"[Hydrogen2026] Placed {in_town} town buildings and {scattered} in the "
+          f"wilderness: {len(placed) / mblocks:.0f} POIs per million blocks "
+          f"(vanilla Pregen08k01: 36), in {time.time() - start:.2f}s.")
     return out_path
+
+
+def _count_kinds(settlements):
+    counts = {}
+    for st in settlements:
+        counts[st.kind.name] = counts.get(st.kind.name, 0) + 1
+    return [(k, counts[k]) for k in towns.TIER_ORDER if k in counts]

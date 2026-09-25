@@ -35,7 +35,7 @@ build a Windows program from Linux):
 make install          # installs a 'hydrogen' launcher and a .desktop entry
 hydrogen              # GTK app
 python3 wizard.py     # Qt wizard
-make test             # 17 regression tests
+make test             # regression tests
 ```
 
 Requires `numpy`, `Pillow`, and either PyGObject/GTK4 (for `main.py`) or PyQt6
@@ -63,14 +63,34 @@ Worlds are written to:
 
 - **World size** — 4096 to 16384. A 16384 map takes about 80 seconds and 6 GB
   of RAM.
-- **Elevation** — Flat through Extreme; 16 to 233 blocks of relief.
-- **Water bodies** — shapes the terrain. Rivers & Lakes carves valleys.
+- **Elevation** — Flat through Extreme; 8 to 224 blocks of relief, calibrated so Default sits at vanilla's ~50-block lowlands with mountains as the exception rather than the rule.
+- **Water bodies** — Ponds, Lakes or Rivers & Lakes (about 3%, 7% or 12% of
+  the map). Basins are carved into real lakes with a level surface and the
+  flood seeds are written to `water_info.xml`, so they fill in game. Roads
+  route around them and no building is placed in one.
 - **Biomes** — relative weights for the five game biomes: forest, burnt forest,
   desert, snow, wasteland.
-- **Architectural style** — five road-network layouts, from suburban sprawl to
-  a Judge Dredd megacity and a Chicago grid.
-- **Cities / Towns** — how much road exists, which is what decides how many
-  buildings fit. The wizard shows the estimate live.
+- **Architectural style** — five town plans: Standard (the game's own
+  settlement counts at vanilla density, ~36 POIs per million blocks), Morioh
+  (suburbs, no skyline), Mega-City One (one city edge to edge, ~150 per
+  million blocks, over 4x vanilla), Chicago (one strict grid) and Wasteland
+  (a few sparse ruins).
+- **Cities / Towns** — scale how many settlements each plan lays down. The
+  wizard shows a live estimate of the buildings they hold.
+
+### How towns are built (`towns.py`)
+
+Settlements come in five tiers sized in vanilla's own 150-block tiles —
+big city (28–40), city (10–15), town (7–8), village (4–6), hamlet (1–2) — each
+with a count, a size multiplier and a **density** from 0 (a few buildings on
+mostly vacant lots, ~10% of block ground built on) to 1 (packed, ~75%).
+Each settlement picks flat dry ground, lays an axis-aligned street grid inside
+an irregular outline, drops blocks that are wet or steep, and eases its ground
+into a gentle surface the way vanilla levels its town tiles. Blocks are filled
+by choosing buildings that *fit* — rows facing every street, then the interior
+— zoned downtown → commercial/industrial → residential from the centre out.
+Traders scale with town area. Highways join the settlements, routed around
+water, up gentle slopes and around towns they do not serve.
 
 ## Notes on correctness
 

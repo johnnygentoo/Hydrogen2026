@@ -94,6 +94,48 @@ def _declared_size(world_dir, problems):
     return w
 
 
+# A decoration's y is the ground level under it: in Pregen08k01, y equals the
+# terrain height at the prefab's corner plus one for 96% of decorations and is
+# within a block or two for the rest (sloped lots, tile seams). Anything wider
+# than this is a building hanging in the air or buried in a hill.
+PREFAB_HEIGHT_TOLERANCE = 4
+PREFAB_HEIGHT_MISMATCH_LIMIT = 0.10
+
+
+def _check_prefab_heights(world_dir, size, positions, deep):
+    """positions: [(x, y, z)] of in-bounds decorations."""
+    problems = []
+    if all(y == 0 for _, y, _ in positions):
+        problems.append(Problem(
+            ERROR, "prefab-at-bedrock",
+            f"all {len(positions)} prefabs have y=0. The game places a "
+            f"decoration at the y written here, so every building sits at "
+            f"bedrock, buried under the terrain, with only the tallest towers "
+            f"showing above ground. y must be the ground level under the lot."))
+        return problems
+    dtm_path = os.path.join(world_dir, "dtm.raw")
+    if not deep or not os.path.isfile(dtm_path):
+        return problems
+    nbytes = os.path.getsize(dtm_path)
+    if nbytes != size * size * 2:
+        return problems
+    h = np.memmap(dtm_path, dtype=np.uint16, mode="r").reshape(size, size)
+    half = size // 2
+    off = 0
+    for x, y, z in positions:
+        ground = int(h[z + half, x + half]) / 256.0 + 1.0
+        if abs(y - ground) > PREFAB_HEIGHT_TOLERANCE:
+            off += 1
+    share = off / len(positions)
+    if share > PREFAB_HEIGHT_MISMATCH_LIMIT:
+        problems.append(Problem(
+            WARN, "prefab-height-mismatch",
+            f"{off} of {len(positions)} prefabs ({100 * share:.0f}%) have a y "
+            f"more than {PREFAB_HEIGHT_TOLERANCE} blocks from the terrain under "
+            f"them; those buildings will float or be buried."))
+    return problems
+
+
 def check_world(world_dir, deep=True):
     """Returns a list of Problem. Empty means the world looks loadable."""
     problems = []
@@ -286,17 +328,22 @@ def check_world(world_dir, deep=True):
             if size:
                 half = size // 2
                 oob = 0
+                inside = []
                 for d in decos:
                     try:
-                        x, _, z = (int(float(v)) for v in d.get("position", "").split(","))
+                        x, y, z = (int(float(v)) for v in d.get("position", "").split(","))
                     except Exception:
                         continue
                     if not (-half <= x < half and -half <= z < half):
                         oob += 1
+                    else:
+                        inside.append((x, y, z))
                 if oob:
                     problems.append(Problem(
                         ERROR, "prefab-out-of-bounds",
                         f"{oob} prefabs sit outside the {size}x{size} map."))
+                if inside:
+                    problems.extend(_check_prefab_heights(world_dir, size, inside, deep))
         except ET.ParseError as e:
             problems.append(Problem(ERROR, "prefabs-malformed", f"prefabs.xml: {e}"))
 

@@ -36,10 +36,6 @@ BIOME_COLORS = {
 DTM_MIN = 0
 DTM_MAX = 65535
 
-# Shipped worlds leave splat3 ~98% transparent; it is a detail overlay on top of
-# the opaque splat1 base, not a full repaint of the terrain.
-SPLAT3_PERCENTILE = 98.0
-
 # Blocks per biome noise cell. Biomes are supposed to be continent-scale: the
 # shipped Pregen06k/08k/Navezgane worlds average 5-7 colour transitions per row
 # when sampled at 320px. The old divisor of 128 gave a 64-cell grid on an 8192
@@ -541,28 +537,54 @@ def _write_relief_preview(png_path, height, max_px=1600):
     return png_path
 
 
-def generate_splatmaps(world_dir, size, height_array):
+def generate_splatmaps(world_dir, size, height_array=None, roads=None,
+                       road_width=10):
     """
     Generates splat1-4.png.
 
     Channel usage verified against the shipped Pregen06k/Pregen08k worlds:
       splat1  R=255 everywhere (opaque base terrain layer), GBA unused
       splat2  fully zero
-      splat3  sparse RGBA overlay -- R, G and A carry detail, B is always 0
+      splat3  the ROAD map: R+A = asphalt, G+A = gravel, B always 0
       splat4  sparse, B channel only
-    All four are RGBA. splat3 is an overlay, not a full repaint: vanilla leaves
-    ~98% of it transparent, so slope detail is applied only to genuinely steep
-    terrain rather than painting the whole world.
+    All four are RGBA.
+
+    splat3 is not a rock overlay. Cropping Pregen08k01 around its POIs shows
+    exactly two things drawn in it: ~20px-wide red highways and ~5px-wide green
+    country roads, both with alpha 255, and nothing else -- 1.3% of the map.
+    The previous version painted steep slopes into the red channel, which the
+    game renders as asphalt smeared down every hillside, while the road network
+    the packer had laid out was never drawn at all.
+
+    roads is the packer's list of polylines in world coordinates. A
+    poi_packer.RoadNetwork also says which polylines are highways, and each is
+    painted at the width the packer reserved and graded for it; a plain list
+    is painted road_width wide. Painting highways at street width left six
+    blocks of every graded highway as bare dirt. height_array is accepted for
+    call-compatibility and not needed.
     """
+    from PIL import ImageDraw
+
     start = time.time()
     os.makedirs(world_dir, exist_ok=True)
     print(f"[Hydrogen2026] Baking {size}x{size} splat maps...")
 
-    gy, gx = np.gradient(height_array.astype(np.float32))
-    slope = np.sqrt(gx ** 2 + gy ** 2)
-    max_slope = float(slope.max())
-    if max_slope > 0:
-        slope /= max_slope
+    # Rasterise the roads once at block resolution. An "L" image is one byte
+    # per block, which is 268 MB on a 16384 map -- fine -- where a float mask
+    # would not be.
+    mask = Image.new("L", (size, size), 0)
+    if roads:
+        draw = ImageDraw.Draw(mask)
+        half = size // 2
+        half_width = getattr(roads, "half_width", None)
+        for i, line in enumerate(roads):
+            pts = [(x + half, z + half) for x, z in line]
+            width = 2 * half_width(i) if half_width else road_width
+            if len(pts) >= 2:
+                draw.line(pts, fill=255, width=width, joint="curve")
+    road8 = np.array(mask)
+    del mask
+    coverage = 100.0 * float((road8 > 0).mean())
 
     # Build and release one map at a time. Holding all four RGBA arrays at once
     # costs 4 * size^2 * 4 bytes, which is 4.3 GB on a 16384 map before the
@@ -575,23 +597,9 @@ def generate_splatmaps(world_dir, size, height_array):
         del arr
         return path
 
-    # splat3: sparse rock detail on steep ground only, in the channels vanilla
-    # uses. The cut is a percentile, not a fixed slope value, so coverage stays
-    # near the ~2% the shipped worlds use whatever the elevation setting.
-    cut = float(_percentile_thresholds(slope, [SPLAT3_PERCENTILE])[0])
-    ceiling = float(slope.max())
-    if ceiling > cut:
-        steep = np.clip((slope - cut) / (ceiling - cut), 0.0, 1.0)
-    else:
-        steep = np.zeros_like(slope)
-    del slope
-    steep8 = (steep * 255).astype(np.uint8)
-    coverage = 100.0 * float((steep > 0).mean())
-    del steep
-
     def fill_splat3(arr):
-        arr[:, :, 0] = steep8   # rock
-        arr[:, :, 3] = steep8   # coverage/alpha
+        arr[:, :, 0] = road8   # asphalt
+        arr[:, :, 3] = road8   # coverage/alpha
 
     write("splat1", lambda a: a[:, :, 0].fill(255))   # opaque base layer
     write("splat2", lambda a: None)                   # zero in every shipped world
@@ -599,7 +607,7 @@ def generate_splatmaps(world_dir, size, height_array):
     write("splat4", lambda a: None)                   # B channel only, left empty
 
     print(f"[Hydrogen2026] splat maps baked in {time.time() - start:.2f}s "
-          f"(splat3 coverage {coverage:.1f}%).")
+          f"(roads cover {coverage:.2f}% of splat3).")
     return splat3_path
 
 

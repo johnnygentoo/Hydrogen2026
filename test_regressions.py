@@ -228,13 +228,15 @@ def t_roads(tmp):
 @test("rotated POIs reserve the correct footprint (no overlaps)")
 def t_no_overlap(tmp):
     db = {p["name"]: p for p in json.load(open(DB))}
+    _, _, h = mg.generate_heightmap(tmp, size=2048, water_mode=0, elev_mode=0, seed=SEED)
     for preset in range(5):
         path = poi_packer.pack_cities(tmp, map_size=2048, poi_db_path=DB,
-                                      style_preset=preset, seed=3, target_pois=400)
+                                      style_preset=preset, seed=3, target_pois=400,
+                                      height_array=h)
         grid = np.zeros((2048, 2048), dtype=bool)
         n = 0
         for m in re.finditer(
-                r'name="([^"]+)" position="(-?\d+),0,(-?\d+)" rotation="(\d)"',
+                r'name="([^"]+)" position="(-?\d+),\d+,(-?\d+)" rotation="(\d)"',
                 open(path).read()):
             name, x, z, rot = m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4))
             p = db[name]
@@ -258,8 +260,9 @@ def t_water(tmp):
         return
     db = {p["name"]: p for p in json.load(open(DB))}
     path = poi_packer.pack_cities(tmp, map_size=SIZE, poi_db_path=DB, style_preset=3,
-                                  water_mask=water, seed=5, target_pois=200)
-    for m in re.finditer(r'name="([^"]+)" position="(-?\d+),0,(-?\d+)" rotation="(\d)"',
+                                  water_mask=water, seed=5, target_pois=200,
+                                  height_array=h)
+    for m in re.finditer(r'name="([^"]+)" position="(-?\d+),\d+,(-?\d+)" rotation="(\d)"',
                          open(path).read()):
         name, x, z, rot = m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4))
         p = db[name]
@@ -329,7 +332,8 @@ def t_world_files(tmp):
     mg.generate_splatmaps(tmp, size=SIZE, height_array=h)
     rgb = np.array(Image.open(bp).convert("RGB"))
     poi_packer.pack_cities(tmp, map_size=SIZE, poi_db_path=DB, style_preset=3,
-                           seed=9, target_pois=100)
+                           seed=9, target_pois=100, height_array=h)
+    mg.write_dtm(os.path.join(tmp, "dtm.raw"), h)
     boilerplate.bake_boilerplate(tmp, "T", size=SIZE, height_array=h, biome_array=rgb)
     required = {"biomes.png", "checksums.txt", "dtm.raw", "main.ttw",
                 "map_info.xml", "prefabs.xml", "radiation.png",
@@ -402,7 +406,8 @@ def t_worldcheck_clean(tmp):
     mg.generate_splatmaps(tmp, size=SIZE, height_array=h)
     rgb = np.array(Image.open(bp).convert("RGB"))
     poi_packer.pack_cities(tmp, map_size=SIZE, poi_db_path=DB, style_preset=3,
-                           seed=9, target_pois=100)
+                           seed=9, target_pois=100, height_array=h)
+    mg.write_dtm(os.path.join(tmp, "dtm.raw"), h)
     boilerplate.bake_boilerplate(tmp, "T", size=SIZE, height_array=h,
                                  biome_array=rgb)
     problems = worldcheck.check_world(tmp)
@@ -476,6 +481,84 @@ def t_preview_not_in_world(tmp):
     assert os.path.exists(os.path.join(cache, "dtm_preview.png"))
 
 
+@test("prefabs stand on the ground: y is the levelled terrain plus one")
+def t_prefab_heights(tmp):
+    # Every decoration used to be written at y=0. The game puts the prefab at
+    # the y it is given, so every building sat at bedrock under 40-90 blocks of
+    # terrain and only the 130-160-block New York towers showed above ground:
+    # "giant buildings sprouting from bedrock". The shipped worlds level the
+    # ground under each lot and write y = level + 1 (Pregen08k01: 47.2 -> 48).
+    import towns
+    db = {p["name"]: p for p in json.load(open(DB))}
+    size = 2048
+    _, _, h = mg.generate_heightmap(tmp, size=size, water_mode=0, elev_mode=3, seed=SEED)
+    before = h.copy()
+    plan = towns.TownPlan(tiers={"town": towns.Tier(4, 1.0, 0.7)}, wilderness=10)
+    path = poi_packer.pack_cities(tmp, map_size=size, poi_db_path=DB, seed=11,
+                                  height_array=h, plan=plan)
+    half = size // 2
+    n = 0
+    for m in re.finditer(
+            r'name="([^"]+)" position="(-?\d+),(-?\d+),(-?\d+)" rotation="(\d)"',
+            open(path).read()):
+        name, x, y, z, rot = m.group(1), *map(int, m.group(2, 3, 4, 5))
+        p = db[name]
+        fx, fz = (p["size_x"], p["size_z"]) if rot % 2 == 0 else (p["size_z"], p["size_x"])
+        lot = h[z + half:z + half + fz, x + half:x + half + fx]
+        assert y > 0, f"{name} is at bedrock"
+        assert lot.min() == lot.max(), f"{name}: lot is not level ({lot.min()}-{lot.max()})"
+        assert lot[0, 0] // 256 + 1 == y, \
+            f"{name}: y={y} but the levelled ground is {lot[0, 0] / 256:.2f}"
+        roof = y + p.get("y_offset", 0) + p["size_y"]
+        assert roof <= 255, f"{name}: roof at {roof} pokes through the 255 sky"
+        n += 1
+    assert n > 20, f"only {n} prefabs placed"
+    assert (h != before).any(), "the heightmap was never touched"
+    # The skirt must blend, not cliff: settling may not leave a step taller
+    # than the roughest step already in the raw terrain, plus one block.
+    def worst(a):
+        a = a.astype(np.int32)
+        return max(np.abs(np.diff(a, axis=0)).max(), np.abs(np.diff(a, axis=1)).max())
+    raw, after = worst(before), worst(h)
+    assert after <= raw + 256, \
+        f"settling left a {after / 256:.1f}-block cliff (raw terrain: {raw / 256:.1f})"
+
+
+@test("worldcheck rejects a world whose prefabs are all at bedrock")
+def t_worldcheck_bedrock(tmp):
+    _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=0, seed=SEED)
+    bp = mg.generate_biomes(tmp, size=SIZE, height_array=h, seed=SEED)
+    mg.generate_splatmaps(tmp, size=SIZE, height_array=h)
+    rgb = np.array(Image.open(bp).convert("RGB"))
+    # No heightmap given: the packer falls back to y=0, exactly the old output.
+    poi_packer.pack_cities(tmp, map_size=SIZE, poi_db_path=DB, style_preset=3,
+                           seed=9, target_pois=100)
+    boilerplate.bake_boilerplate(tmp, "T", size=SIZE, height_array=h, biome_array=rgb)
+    codes = {p.code for p in worldcheck.check_world(tmp)
+             if p.severity == worldcheck.ERROR}
+    assert "prefab-at-bedrock" in codes, f"bedrock prefabs passed validation: {codes}"
+
+
+@test("splat3 paints the road network as asphalt, not slopes as rock")
+def t_road_splat(tmp):
+    # Pregen08k01's splat3 holds exactly two things: red+alpha highways and
+    # green+alpha country roads. Slopes painted red render as asphalt on every
+    # hillside, and the packer's roads were never drawn at all.
+    _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=0, elev_mode=4, seed=SEED)
+    roads = [[(-300, -300), (300, 300)], [(-400, 200), (400, 200)]]
+    mg.generate_splatmaps(tmp, size=SIZE, height_array=h, roads=roads)
+    s3 = np.array(Image.open(os.path.join(tmp, "splat3.png")))
+    half = SIZE // 2
+    for x, z in ((0, 0), (0, 200), (250, 200), (-200, -200)):
+        px = s3[z + half, x + half]
+        assert px[0] == 255 and px[3] == 255, f"no asphalt at ({x},{z}): {px}"
+    off = s3[half - 300, half + 300]
+    assert off[0] == 0 and off[3] == 0, f"asphalt off-road: {off}"
+    assert s3[:, :, 1].max() == 0 and s3[:, :, 2].max() == 0, "G/B must be untouched"
+    cov = float((s3[:, :, 3] > 0).mean())
+    assert 0 < cov < 0.05, f"road coverage {cov:.1%} is implausible"
+
+
 @test("Default elevation is vanilla-like: lowland median, mountains the exception")
 def t_elevation_calibration(tmp):
     # Pregen08k01 and Pregen06k01 both sit at a median of 48 blocks. The old
@@ -526,6 +609,160 @@ def t_water_share(tmp):
     assert 0.02 < share < 0.15, f"'Lakes' floods {share:.0%} of the map"
 
 
+@test("roads stay out of the water and highways go around lakes")
+def t_roads_dry(tmp):
+    import random
+    size = 2048
+    _, _, h = mg.generate_heightmap(tmp, size=size, water_mode=3, seed=SEED)
+    mask, _ = mg.carve_water(h, 3)
+    if not mask.any():
+        return
+    half = size // 2
+    for preset in range(5):
+        roads = poi_packer.build_road_network(size, preset, random.Random(2),
+                                              water_mask=mask, height_array=h)
+        assert roads, f"preset {preset} has no roads"
+        wet = total = 0
+        for line in roads:
+            for (x0, z0), (x1, z1) in zip(line, line[1:]):
+                n = max(2, int(np.hypot(x1 - x0, z1 - z0)))
+                for sx, sz in zip(np.linspace(x0, x1, n), np.linspace(z0, z1, n)):
+                    total += 1
+                    wet += bool(mask[int(sz) + half, int(sx) + half])
+        assert wet <= 0.01 * total, f"preset {preset}: {wet}/{total} road samples in water"
+        for hx, hz in roads.hubs:
+            assert not mask[hz + half, hx + half], f"preset {preset}: hub in a lake"
+    # Every settlement is joined: a spanning tree needs n - 1 highways.
+    routed = poi_packer.build_road_network(size, 0, random.Random(2),
+                                           water_mask=mask, height_array=h)
+    assert routed.trunk_count >= len(routed.settlements) - 1, \
+        f"{len(routed.settlements)} settlements but only {routed.trunk_count} highways"
+
+
+@test("terrain under a road is graded, not painted over every bump")
+def t_road_grading(tmp):
+    size = 1024
+    _, _, h = mg.generate_heightmap(tmp, size=size, water_mode=0, elev_mode=4, seed=SEED)
+    roads = poi_packer.RoadNetwork([[(-400, -300), (350, 380)]])
+    roads.trunk_count = 1
+    half = size // 2
+    line = roads[0]
+    (x0, z0), (x1, z1) = line
+    n = int(np.hypot(x1 - x0, z1 - z0))
+    def profile(arr):
+        return np.array([arr[int(z0 + (z1 - z0) * i / n) + half,
+                             int(x0 + (x1 - x0) * i / n) + half]
+                         for i in range(n)], dtype=np.float32) / 256.0
+    before = profile(h)
+    poi_packer.settle_roads(h, roads)
+    after = profile(h)
+    rough_before = float(np.abs(np.diff(before, 2)).mean())
+    rough_after = float(np.abs(np.diff(after, 2)).mean())
+    assert rough_after < rough_before * 0.5, \
+        f"road profile roughness {rough_before:.3f} -> {rough_after:.3f}"
+    # Across the road the surface is level: same height 4 blocks either side.
+    mid = n // 2
+    cx, cz = int(x0 + (x1 - x0) * mid / n) + half, int(z0 + (z1 - z0) * mid / n) + half
+    ux, uz = (x1 - x0) / n, (z1 - z0) / n
+    a = h[int(cz + ux * 4), int(cx - uz * 4)] / 256.0
+    b = h[int(cz - ux * 4), int(cx + uz * 4)] / 256.0
+    assert abs(a - b) < 0.6, f"road is cambered {a:.2f} vs {b:.2f}"
+
+
+@test("POIs are zoned by distance from the city core")
+def t_districts(tmp):
+    # Downtown tags at a city's core, homes at its edge. A random draw from
+    # the whole pool put skyscrapers beside farms.
+    import towns
+    db = {p["name"]: p for p in json.load(open(DB))}
+    _, _, h = mg.generate_heightmap(tmp, size=4096, water_mode=0, elev_mode=0, seed=SEED)
+    plan = towns.TownPlan(tiers={"city": towns.Tier(3, 1.5, 0.8)}, wilderness=0)
+    sink = poi_packer.RoadNetwork()
+    path = poi_packer.pack_cities(tmp, map_size=4096, poi_db_path=DB, seed=3,
+                                  height_array=h, plan=plan, road_sink=sink)
+    core_tags, edge_tags = [], []
+    for m in re.finditer(r'name="([^"]+)" position="(-?\d+),\d+,(-?\d+)"',
+                         open(path).read()):
+        p = db[m.group(1)]
+        x, z = int(m.group(2)) + p["size_x"] / 2, int(m.group(3)) + p["size_z"] / 2
+        d = min(np.hypot(x - s.centre[0], z - s.centre[1]) / s.radius
+                for s in sink.settlements)
+        if d < 0.3:
+            core_tags.extend(p["tags"])
+        elif d > 0.7:
+            edge_tags.extend(p["tags"])
+    assert core_tags and edge_tags
+    core_share = core_tags.count("downtown") / len(core_tags)
+    edge_share = edge_tags.count("downtown") / len(edge_tags)
+    assert core_share > edge_share * 2, \
+        f"downtown share at core {core_share:.2f} vs edge {edge_share:.2f}"
+    # Mega-City is one city: its buildings are city buildings. With districts
+    # sized for towns, 604 of 639 were zoned country.
+    path = poi_packer.pack_cities(tmp, map_size=2048, poi_db_path=DB, style_preset=2,
+                                  seed=3, height_array=h[:2048, :2048].copy(),
+                                  wilderness_pois=0)
+    names = re.findall(r'name="([^"]+)"', open(path).read())
+    rural = sum(1 for n in names
+                if set(db[n]["tags"]) & {"rural", "countryresidential", "wilderness"}
+                and not set(db[n]["tags"]) & {"downtown", "commercial", "industrial",
+                                              "residential"})
+    assert names and rural / len(names) < 0.05, \
+        f"{rural} of Mega-City's {len(names)} buildings are country buildings"
+
+
+@test("the density control spans desolate to packed, smoothly")
+def t_density(tmp):
+    # The old packer could not get past ~580 buildings on a 4096 map whatever
+    # it was asked for: 65-77% of its attempts overlapped a road or a lot.
+    import towns
+    _, _, h0 = mg.generate_heightmap(tmp, size=2048, water_mode=0, elev_mode=0, seed=SEED)
+    counts = []
+    for d in (0.0, 0.25, 0.5, 0.75, 1.0):
+        plan = towns.TownPlan(tiers={"city": towns.Tier(2, 1.0, d)}, wilderness=0)
+        path = poi_packer.pack_cities(tmp, map_size=2048, poi_db_path=DB, seed=1,
+                                      height_array=h0.copy(), plan=plan)
+        counts.append(open(path).read().count("<decoration"))
+    assert counts == sorted(counts), f"density is not monotonic: {counts}"
+    assert counts[-1] >= 4 * counts[0], f"density 0..1 only spans {counts}"
+    steps = np.diff(counts) / max(1, counts[-1] - counts[0])
+    assert steps.max() < 0.6, f"density jumps at one step: {counts}"
+
+
+@test("Mega-City out-builds the game's own densest generation")
+def t_beats_vanilla(tmp):
+    # Pregen08k01: 2422 real POIs on 8192^2 = 36 per million blocks.
+    size = 2048
+    _, _, h = mg.generate_heightmap(tmp, size=size, water_mode=0, elev_mode=2, seed=SEED)
+    path = poi_packer.pack_cities(tmp, map_size=size, poi_db_path=DB, style_preset=2,
+                                  seed=1, height_array=h)
+    per_mblock = open(path).read().count("<decoration") / (size * size / 1e6)
+    assert per_mblock > 3 * 36, f"Mega-City is only {per_mblock:.0f} POIs per million blocks"
+
+
+@test("packing never breaks a lake: rims stay above the surface, beds below")
+def t_lakes_survive_packing(tmp):
+    # Lakes were carved, then the road and lot grading reshaped the ground
+    # around them with no regard for either: rims lowered below the surface let
+    # the flood escape, and up to 5144 bed cells were raised out of the water.
+    size = 2048
+    for preset in (0, 2, 3):
+        _, _, h = mg.generate_heightmap(tmp, size=size, water_mode=3, seed=SEED + preset)
+        mask, seeds = mg.carve_water(h, 3)
+        assert seeds, "no lakes to test with"
+        poi_packer.pack_cities(tmp, map_size=size, poi_db_path=DB, style_preset=preset,
+                               seed=preset, target_pois=800, water_mask=mask,
+                               height_array=h)
+        half = size // 2
+        labels, _ = mg._label_runs(mask)
+        for x, y, z in seeds:
+            comp = labels == labels[z + half, x + half]
+            rim = mg._dilate8(comp) & ~comp
+            assert h[rim].min() / 256.0 >= y + 1, \
+                f"preset {preset}: a lake at y={y} spills over its rim"
+            assert h[comp].max() / 256.0 < y, \
+                f"preset {preset}: a lake at y={y} has bed above its surface"
+
+
 @test("the same seed builds the same world")
 def t_seeded(tmp):
     # The seed only reached the packer; terrain, rivers, biomes and spawns came
@@ -545,6 +782,45 @@ def t_seeded(tmp):
     assert (other != a[0]).any(), "a different seed gave the same terrain"
 
 
+@test("roads never climb faster than MAX_ROAD_GRADE")
+def t_road_grade(tmp):
+    _, _, h = mg.generate_heightmap(tmp, size=1024, water_mode=0, elev_mode=4, seed=SEED)
+    roads = poi_packer.RoadNetwork([[(-400, -300), (350, 380)]])
+    roads.trunk_count = 1
+    poi_packer.settle_roads(h, roads)
+    (x0, z0), (x1, z1) = roads[0]
+    n = int(np.hypot(x1 - x0, z1 - z0))
+    prof = np.array([h[int(z0 + (z1 - z0) * i / n) + 512, int(x0 + (x1 - x0) * i / n) + 512]
+                     for i in range(0, n, 8)], dtype=np.float32) / 256.0
+    step = 8 * np.hypot(x1 - x0, z1 - z0) / n
+    grade = float(np.abs(np.diff(prof)).max()) / step
+    assert grade <= poi_packer.MAX_ROAD_GRADE + 0.1, f"road climbs {grade:.2f} blocks per block"
+
+
+@test("splat3 paints highways at the width they were graded")
+def t_highway_width(tmp):
+    roads = poi_packer.RoadNetwork([[(-300, 0), (300, 0)], [(0, -300), (0, -100)]])
+    roads.trunk_count = 1
+    mg.generate_splatmaps(tmp, size=1024, roads=roads)
+    a = np.array(Image.open(os.path.join(tmp, "splat3.png")))[:, :, 3]
+    trunk = int((a[:, 512 + 200] > 0).sum())
+    street = int((a[512 - 200, :] > 0).sum())
+    assert trunk >= 2 * poi_packer.TRUNK_HALF_WIDTH - 1, f"highway painted {trunk} wide"
+    assert street < trunk, f"street ({street}) painted as wide as a highway ({trunk})"
+
+
+@test("single-city presets never centre on a lake")
+def t_centre_dry(tmp):
+    import random
+    size = 1024
+    mask = np.zeros((size, size), dtype=bool)
+    mask[size // 2 - 80:size // 2 + 80, size // 2 - 80:size // 2 + 80] = True
+    for preset in (poi_packer.PRESET_MEGACITY, poi_packer.PRESET_CHICAGO):
+        roads = poi_packer.build_road_network(size, preset, random.Random(1), water_mask=mask)
+        (hx, hz), = roads.hubs
+        assert not mask[hz + size // 2, hx + size // 2], f"preset {preset}: centre in the lake"
+
+
 @test("world names that escape the worlds folder are refused")
 def t_world_name(tmp):
     import core
@@ -552,6 +828,40 @@ def t_world_name(tmp):
         s = core.BakeSettings(world_name=bad, mod_paths=["x"])
         assert core.validate(s), f"{bad!r} was accepted"
     assert not core.validate(core.BakeSettings(world_name="Ok.World", mod_paths=["x"]))
+
+
+@test("core.bake runs end to end, reproducibly, and leaves a valid world")
+def t_core_bake(tmp):
+    # Nothing else drives the whole pipeline: a name deleted from core.py
+    # (resolve_seed, once) passed every other test and crashed every bake.
+    import core
+    prefabs = os.path.join(tmp, "Prefabs", "POIs")
+    os.makedirs(prefabs)
+    rng = np.random.default_rng(0)
+    tags = ["downtown", "commercial", "industrial", "residential", "countrytown",
+            "countryresidential", "rural", "wilderness"]
+    for i in range(60):
+        sx, sz = (int(v) for v in rng.integers(12, 40, 2))
+        with open(os.path.join(prefabs, f"poi_{i:02d}.xml"), "w") as f:
+            f.write(f'<prefab><property name="PrefabSize" value="{sx}, 12, {sz}"/>'
+                    f'<property name="YOffset" value="-1"/>'
+                    f'<property name="Tags" value="{tags[i % len(tags)]}"/></prefab>')
+    with open(os.path.join(prefabs, "trader_test.xml"), "w") as f:
+        f.write('<prefab><property name="PrefabSize" value="40, 20, 40"/>'
+                '<property name="Tags" value="trader"/></prefab>')
+    digests = []
+    for run in ("a", "b"):
+        st = core.BakeSettings(world_name=f"hydrogen_selftest_{run}", size=4096, water=2,
+                               mod_paths=[os.path.join(tmp, "Prefabs")], seed=7,
+                               output_dir=os.path.join(tmp, run))
+        r = core.bake(st, poi_db_path=os.path.join(tmp, "db.json"))
+        if r.overview_png and os.path.exists(r.overview_png):
+            os.remove(r.overview_png)
+        assert r.poi_count > 100, f"only {r.poi_count} POIs"
+        assert r.seed == 7
+        assert not os.path.exists(os.path.join(r.world_dir, core.INCOMPLETE_MARKER))
+        digests.append(open(os.path.join(r.world_dir, "prefabs.xml")).read())
+    assert digests[0] == digests[1], "one seed baked two different worlds"
 
 
 def main():

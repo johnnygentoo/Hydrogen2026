@@ -81,10 +81,13 @@ def render(out_path, size, biome_rgb=None, water_mask=None, prefabs_xml=None,
     draw.line([(0, px / 2), (px, px / 2)], fill=(255, 255, 255, 46), width=1)
 
     if roads:
-        for line in roads:
+        trunks = getattr(roads, "trunk_count", 0)
+        for i, line in enumerate(roads):
             pts = [((x + half) * scale, (z + half) * scale) for x, z in line]
             if len(pts) > 1:
-                draw.line(pts, fill=ROAD + (170,), width=2, joint="curve")
+                # Highways are drawn heavier than the streets that hang off them.
+                draw.line(pts, fill=ROAD + (200 if i < trunks else 150,),
+                          width=3 if i < trunks else 2, joint="curve")
 
     counts = {"poi": 0, "trader": 0}
     if prefabs_xml and os.path.isfile(prefabs_xml):

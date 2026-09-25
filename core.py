@@ -22,6 +22,7 @@ import paths
 import overview
 import poi_packer
 import poi_parser
+import towns
 import worldcheck
 
 log = diagnostics.get_logger("core")
@@ -144,7 +145,9 @@ def validate(settings):
     return problems
 
 
-MAX_POIS = 25000
+# A ceiling on town buildings, only so a runaway plan cannot write a world
+# the game chokes on. A 16384 Mega-City at full density comes to ~47000.
+MAX_POIS = 60000
 
 
 def resolve_seed(settings):
@@ -164,26 +167,26 @@ SEED_TERRAIN, SEED_BIOMES, SEED_SPAWNS = 1, 2, 3
 
 
 def resolve_target(settings):
-    if settings.target_pois:
-        return settings.target_pois
-    return max(200, min(MAX_POIS, estimate_poi_capacity(settings)))
+    """The cap on town buildings: the one asked for, or MAX_POIS."""
+    return settings.target_pois or MAX_POIS
 
 
 def estimate_poi_capacity(settings):
     """
-    How many POIs the chosen road network can physically hold.
-
-    Cheap enough to call on every dropdown change: it builds the road polylines
-    but never touches the terrain or the occupancy grid.
+    Roughly how many buildings the chosen settlements will hold, plus the
+    wilderness scatter. Lays the towns out on flat dry ground (no terrain),
+    so it is cheap enough to call on every dropdown change; real terrain
+    only ever removes blocks, so this is an upper estimate.
     """
     rng = random.Random(settings.seed)
     roads = poi_packer.build_road_network(
         settings.size, settings.preset, rng,
         city_density=settings.cities, town_density=settings.towns)
-    total = sum(float(np.hypot(b[0] - a[0], b[1] - a[1]))
-                for a, b in poi_packer._segments(roads))
-    # 37 blocks is the mean footprint of the vanilla POI set.
-    return int(2.0 * total / (37.0 + poi_packer.LOT_GAP))
+    plan = towns.plan_for_preset(settings.preset, settings.size,
+                                 settings.cities, settings.towns)
+    town = towns.estimate_buildings(roads.settlements)
+    wild = int(plan.wilderness * settings.size ** 2 / 1e6)
+    return min(MAX_POIS, town) + wild
 
 
 def preview_biomes(settings, size=512):
@@ -227,7 +230,7 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
         os.path.dirname(os.path.abspath(__file__)), "poi_db.json")
 
     steps = ["Scanning POIs", "Baking heightmap", "Baking biomes",
-             "Baking splat maps", "Packing cities", "Writing world files",
+             "Packing cities", "Baking splat maps", "Writing world files",
              "Checking the world"]
     total = len(steps)
 
@@ -288,18 +291,16 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
     with diagnostics.stage("water", size=settings.size):
         biome_rgb = np.array(Image.open(biome_png).convert("RGB"))
         # Water is terrain, not a biome colour. Basins are carved into real
-        # lakes here and the flood seeds go into water_info.xml later; dtm.raw
-        # is rewritten so the file on disk holds the carved beds.
+        # lakes here and the flood seeds go into water_info.xml later.
         water, water_seeds = map_generator.carve_water(height, settings.water)
-        map_generator.write_dtm(os.path.join(target, "dtm.raw"), height)
 
+    # Cities are packed BEFORE the splat maps and world files are written, and
+    # with the live heightmap: the packer levels the ground under every lot and
+    # takes each prefab's y from it, the splat maps draw the road network it
+    # laid out, and the spawnpoints read the settled terrain. dtm.raw is then
+    # rewritten so the file on disk is the terrain the prefab heights describe.
     step(3)
-    with diagnostics.stage("splats", size=settings.size):
-        splat_png = map_generator.generate_splatmaps(
-            target, size=settings.size, height_array=height)
-
-    step(4)
-    roads = []
+    roads = poi_packer.RoadNetwork()
     with diagnostics.stage("pack-cities", size=settings.size,
                            preset=settings.preset, pois=len(pois)):
         prefabs = poi_packer.pack_cities(
@@ -307,9 +308,15 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
             style_preset=settings.preset, target_pois=resolve_target(settings),
             water_mask=water, seed=seed,
             city_density=settings.cities, town_density=settings.towns,
-            road_sink=roads)
+            road_sink=roads, height_array=height)
         with open(prefabs) as f:
             placed = sum(1 for line in f if "<decoration" in line)
+        map_generator.write_dtm(os.path.join(target, "dtm.raw"), height)
+
+    step(4)
+    with diagnostics.stage("splats", size=settings.size):
+        splat_png = map_generator.generate_splatmaps(
+            target, size=settings.size, height_array=height, roads=roads)
 
     step(5)
     with diagnostics.stage("world-files", size=settings.size):
@@ -362,10 +369,11 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
                         if p.severity == worldcheck.WARN)
 
     capacity = estimate_poi_capacity(settings)
-    if placed < min(resolve_target(settings), capacity) * 0.7:
+    if placed < min(resolve_target(settings), capacity) * 0.6:
         warnings.append(
-            f"Only {placed} POIs were placed. The road network for this preset "
-            f"caps out near {capacity}; raise Cities/Towns or the world size.")
+            f"Only {placed} POIs were placed of the ~{capacity} these settlements "
+            f"hold on open ground; the terrain (water, steep slopes) took the "
+            f"rest. Flatter terrain or less water leaves more room for towns.")
     if float(water.mean()) > 0.35:
         warnings.append(
             f"Water covers {100 * water.mean():.0f}% of the map, which leaves "
