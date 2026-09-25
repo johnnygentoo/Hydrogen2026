@@ -117,11 +117,23 @@ def generate_radiation(world_dir, size):
     return out_path
 
 
-def generate_water_info(world_dir):
-    """Present and empty in every shipped world; the game expects the file."""
+def generate_water_info(world_dir, seeds=None):
+    """
+    Flood seeds for the game's water system, in Navezgane's format:
+        <WaterSources>
+            <Water pos="1855, 77, 1406"/>
+        </WaterSources>
+    Each seed's y is the surface level; the game floods outward from it. With
+    no seeds the file is present and empty, which every shipped world without
+    water also has. The terrain generator's water setting used to shape the
+    heightmap and stop there, so "Lakes" produced dry hollows.
+    """
     out_path = os.path.join(world_dir, "water_info.xml")
     with open(out_path, "w") as f:
-        f.write("<WaterSources>\n</WaterSources>\n")
+        f.write("<WaterSources>\n")
+        for x, y, z in seeds or []:
+            f.write(f'    <Water pos="{int(x)}, {int(y)}, {int(z)}"/>\n')
+        f.write("</WaterSources>\n")
     return out_path
 
 
@@ -210,7 +222,8 @@ def generate_main_ttw(world_dir, rng=None):
 
 
 def bake_boilerplate(world_dir, world_name, size, height_array=None,
-                     water_mask=None, biome_array=None, seed=None):
+                     water_mask=None, biome_array=None, water_seeds=None,
+                     seed=None):
     """
     Writes every world file that is not terrain or prefabs. seed fixes the
     spawnpoints; main.ttw's GUID stays random, since it is the world's
@@ -223,7 +236,7 @@ def bake_boilerplate(world_dir, world_name, size, height_array=None,
                          water_mask=water_mask, biome_array=biome_array,
                          seed=seed)
     generate_radiation(world_dir, size)
-    generate_water_info(world_dir)
+    generate_water_info(world_dir, water_seeds)
     generate_main_ttw(world_dir)
     write_checksums(world_dir)
     print(f"[Hydrogen2026] Boilerplate written in {time.time() - start:.2f}s.")

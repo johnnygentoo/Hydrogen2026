@@ -60,6 +60,10 @@ BIOME_OUTPUT_MIN = 512
 # Downsample factor for deciding where water sits. Larger = fewer, bigger lakes.
 WATER_BASIN_BLOCKS = 32
 
+# Share of the map under water per Water Bodies setting (Ponds, Lakes,
+# Rivers & Lakes). Pregen08k01 is about 6% water.
+WATER_AREA_SHARE = {1: 0.03, 2: 0.07, 3: 0.12}
+
 
 def _percentile_thresholds(arr, pcts, max_samples=4_000_000):
     """np.percentile promotes to float64 over the whole array, which costs 2 GB
@@ -132,8 +136,20 @@ def generate_biomes(world_dir, size=8192, weights=None, height_array=None, water
     return out_path
 
 
-# Landscape/Elevation -> (floor, ceiling, feature_blocks, octaves, persistence).
-# 256 dtm units per block, so (5000, 45000) spans about 156 blocks.
+# Landscape/Elevation -> (floor, ceiling, feature_blocks, octaves, persistence,
+#                         gamma).
+# 256 dtm units per block, so (6000, 40000) spans about 133 blocks.
+#
+# The bands are calibrated against the shipped worlds. Pregen08k01 sits at a
+# median of 48 blocks with 5th/95th percentiles of 26 and 134; Pregen06k01 is
+# 48 with 37 and 116. The previous Default band ran 19-176 and, because the
+# fractal field is symmetric, put its MEDIAN at 98 blocks -- twice vanilla.
+# That matters beyond looks: the world is 256 blocks tall, and a 160-block
+# New York tower standing on ground at 98 has its roof clipped by the sky.
+#
+# gamma skews the field toward the floor (field ** gamma), which is how the
+# real distribution is shaped: mostly lowland with a mountainous tail, rather
+# than a bell curve centred halfway up the band.
 #
 # feature_blocks is the size of the LARGEST landform. The previous table stored
 # a divisor instead, and had it backwards: Flat used the finest grid, giving a
@@ -145,11 +161,11 @@ def generate_biomes(world_dir, size=8192, weights=None, height_array=None, water
 # ever produce lava-lamp blobs; stacking octaves at halving amplitude and
 # doubling frequency is what gives ridgelines, valleys and foothills.
 ELEVATION_BANDS = {
-    0: (19000, 21500, 3000, 3, 0.35),   # Flat
-    1: (15000, 30000, 2400, 4, 0.42),   # Smooth Hills
-    2: (5000, 45000, 2000, 5, 0.50),    # Default
-    3: (3000, 56000, 1600, 6, 0.55),    # Mountainous
-    4: (1500, 64000, 1300, 6, 0.60),    # Extreme
+    0: (10500, 12500, 3000, 3, 0.35, 1.0),   # Flat:          41-49 blocks
+    1: (8500, 18000, 2400, 4, 0.42, 1.2),    # Smooth Hills:  33-70
+    2: (6000, 40000, 2000, 5, 0.50, 1.8),    # Default:       23-156, median ~55
+    3: (4000, 52000, 1600, 6, 0.55, 2.0),    # Mountainous:   16-203
+    4: (2500, 60000, 1300, 6, 0.60, 2.2),    # Extreme:       10-234
 }
 
 # Octaves are built at this working resolution and upscaled once. Running every
@@ -194,12 +210,208 @@ def water_mask_from_height(height_array, water_mode, basin_blocks=None):
     if span <= 0:
         return np.zeros(h.shape, dtype=bool)
     norm = (h - h.min()) / span
-    threshold = {1: 0.05, 2: 0.15, 3: 0.25}.get(water_mode, 0.0)
     size = h.shape[0]
     small = max(8, size // (basin_blocks or WATER_BASIN_BLOCKS))
     basin = Image.fromarray(norm, mode="F").resize((small, small), Image.Resampling.BOX)
     basin = np.array(basin.resize((size, size), Image.Resampling.BICUBIC))
-    return basin < threshold
+    # Threshold by AREA, not by a fraction of the height range: the terrain is
+    # skewed toward lowland, so "the lowest 15% of the range" was half the map.
+    share = WATER_AREA_SHARE.get(water_mode, 0.0)
+    cut = float(_percentile_thresholds(basin, [100.0 * share])[0])
+    return basin < cut
+
+
+# --------------------------------------------------------------------------
+# Water
+# --------------------------------------------------------------------------
+#
+# The game does not infer water from terrain. Navezgane ships water_info.xml
+# with 39 <Water pos="x, y, z"/> seeds; sampling its dtm.raw at each one shows
+# the seed's y is the SURFACE level (77, 72, 57...) and the terrain under the
+# seed is 2-9 blocks lower. The game floods outward from each seed at that
+# level, so a lake is only a lake if (a) the terrain inside sits below the
+# level and (b) every cell on its rim sits above it, or the flood escapes
+# across the map. carve_water() makes both true by construction.
+
+# Coarse grid used to find lake components; the basin field is smoothed at
+# 32-block scale so nothing is lost at 4.
+LAKE_LABEL_CELL = 4
+# Shallowest and deepest water, in blocks, and how fast the bed falls away
+# from the shore.
+LAKE_MIN_DEPTH = 1.25
+LAKE_MAX_DEPTH = 10.0
+LAKE_DEPTH_PER_BLOCK = 0.6
+LAKE_EROSION_STEPS = 16
+# Flood seeds are laid on a grid across each lake so a large one is filled
+# from many points, as Navezgane's are (4-5 seeds per lake).
+LAKE_SEED_SPACING = 96
+LAKE_SEEDS_MAX = 200
+# A lake whose surface would sit below this is dropped rather than carved to
+# bedrock.
+LAKE_MIN_LEVEL = 4
+
+
+def _label_runs(mask):
+    """
+    Connected-component labels (4-connected) for a 2-D bool mask, without
+    scipy. Rows are split into runs, runs are unioned with the runs they
+    touch on the row above. A smooth basin mask has ~10 runs per row, so
+    this is a few tens of thousands of Python operations even at 16384.
+    Returns (labels int32 array, count).
+    """
+    n_rows, n_cols = mask.shape
+    parent = []
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    runs_by_row = []
+    for r in range(n_rows):
+        row = mask[r]
+        if not row.any():
+            runs_by_row.append([])
+            continue
+        padded = np.concatenate(([False], row, [False]))
+        edges = np.flatnonzero(padded[1:] != padded[:-1])
+        starts, ends = edges[0::2], edges[1::2]
+        runs = []
+        prev = runs_by_row[r - 1] if r else []
+        for a, b in zip(starts, ends):
+            idx = len(parent)
+            parent.append(idx)
+            for pa, pb, pidx in prev:
+                if pa < b and a < pb:
+                    union(idx, pidx)
+            runs.append((int(a), int(b), idx))
+        runs_by_row.append(runs)
+
+    roots = {}
+    labels = np.zeros(mask.shape, dtype=np.int32)
+    for r, runs in enumerate(runs_by_row):
+        for a, b, idx in runs:
+            root = find(idx)
+            lab = roots.setdefault(root, len(roots) + 1)
+            labels[r, a:b] = lab
+    return labels, len(roots)
+
+
+def _dilate8(m):
+    out = m.copy()
+    out[1:, :] |= m[:-1, :]
+    out[:-1, :] |= m[1:, :]
+    out[:, 1:] |= m[:, :-1]
+    out[:, :-1] |= m[:, 1:]
+    out[1:, 1:] |= m[:-1, :-1]
+    out[1:, :-1] |= m[:-1, 1:]
+    out[:-1, 1:] |= m[1:, :-1]
+    out[:-1, :-1] |= m[1:, 1:]
+    return out
+
+
+def _erode4(m):
+    out = m.copy()
+    out[1:, :] &= m[:-1, :]
+    out[:-1, :] &= m[1:, :]
+    out[:, 1:] &= m[:, :-1]
+    out[:, :-1] &= m[:, 1:]
+    out[0, :] = out[-1, :] = False
+    out[:, 0] = out[:, -1] = False
+    return out
+
+
+def carve_water(height, water_mode, basin_blocks=None):
+    """
+    Turns the basin mask into lakes the game will actually fill.
+
+    height (uint16 [z, x], dtm units) is modified in place. Returns
+    (mask, seeds): mask is the bool [z, x] water mask for the packer and the
+    overview; seeds is a list of (x, y, z) world-coordinate flood seeds for
+    water_info.xml, y being the surface level in blocks.
+
+    For each connected basin the surface level is one block below the lowest
+    point of the rim, so water cannot spill; the bed is then carved to a bowl
+    below that level, shallow at the shore and up to LAKE_MAX_DEPTH in the
+    middle. River trenches (water mode 3) are cut to a constant floor by the
+    heightmap generator and so become long level lakes by the same rule.
+    """
+    mask = water_mask_from_height(height, water_mode, basin_blocks)
+    if not mask.any():
+        return mask, []
+
+    size = height.shape[0]
+    half = size // 2
+    c = LAKE_LABEL_CELL
+    coarse = mask.reshape(size // c, c, size // c, c).any(axis=(1, 3))
+    labels, count = _label_runs(coarse)
+    seeds = []
+    kept = 0
+
+    for lab in range(1, count + 1):
+        rows, cols = np.nonzero(labels == lab)
+        if rows.size == 0:
+            continue
+        # Bounding box at full resolution, with a one-cell margin for the rim.
+        z0 = max(0, int(rows.min()) * c - 1)
+        z1 = min(size, (int(rows.max()) + 1) * c + 1)
+        x0 = max(0, int(cols.min()) * c - 1)
+        x1 = min(size, (int(cols.max()) + 1) * c + 1)
+        sub = np.zeros((z1 - z0, x1 - x0), dtype=bool)
+        member = (labels[rows.min():rows.max() + 1, cols.min():cols.max() + 1] == lab)
+        up = np.repeat(np.repeat(member, c, axis=0), c, axis=1)
+        uz0, ux0 = int(rows.min()) * c - z0, int(cols.min()) * c - x0
+        sub[uz0:uz0 + up.shape[0], ux0:ux0 + up.shape[1]] = up
+        comp = sub & mask[z0:z1, x0:x1]
+        if not comp.any():
+            continue
+        h = height[z0:z1, x0:x1]
+        ring = _dilate8(comp) & ~comp
+        if not ring.any():
+            mask[z0:z1, x0:x1][comp] = False
+            continue
+        level = int(h[ring].min()) // 256 - 1
+        if level < LAKE_MIN_LEVEL:
+            mask[z0:z1, x0:x1][comp] = False
+            continue
+
+        # Distance to the shore, in blocks, by repeated erosion.
+        dist = np.zeros(comp.shape, dtype=np.int16)
+        cur = comp
+        for k in range(1, LAKE_EROSION_STEPS + 1):
+            nxt = _erode4(cur)
+            dist[cur & ~nxt] = k
+            cur = nxt
+            if not cur.any():
+                break
+        dist[cur] = LAKE_EROSION_STEPS + 1
+        depth = np.clip(LAKE_MIN_DEPTH + (dist - 1) * LAKE_DEPTH_PER_BLOCK,
+                        LAKE_MIN_DEPTH, LAKE_MAX_DEPTH).astype(np.float32)
+        bed = np.maximum(level - depth, 1.0) * 256.0
+        h[comp] = np.minimum(h[comp].astype(np.float32), bed[comp]).astype(np.uint16)
+
+        # Flood seeds: a grid across the interior, or the single deepest cell.
+        inner = comp & (dist >= 3)
+        zs, xs = np.nonzero(inner)
+        picked = [(x, z) for z, x in zip(zs, xs)
+                  if (z + z0) % LAKE_SEED_SPACING == LAKE_SEED_SPACING // 2
+                  and (x + x0) % LAKE_SEED_SPACING == LAKE_SEED_SPACING // 2]
+        if not picked:
+            flat = int(np.argmax(dist))
+            picked = [(flat % comp.shape[1], flat // comp.shape[1])]
+        for x, z in picked[:LAKE_SEEDS_MAX]:
+            seeds.append((int(x + x0 - half), int(level), int(z + z0 - half)))
+        kept += 1
+
+    print(f"[Hydrogen2026] Water: {kept} lakes, {len(seeds)} flood seeds, "
+          f"{100.0 * mask.mean():.1f}% of the map.")
+    return mask, seeds
 
 
 def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2,
@@ -225,7 +437,7 @@ def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2,
     os.makedirs(preview_dir, exist_ok=True)
     png_path = os.path.join(preview_dir, "dtm_preview.png")
 
-    floor, ceiling, feature_blocks, octaves, persistence = ELEVATION_BANDS.get(
+    floor, ceiling, feature_blocks, octaves, persistence, gamma = ELEVATION_BANDS.get(
         elev_mode, ELEVATION_BANDS[2])
     world = detail_size or size
     print(f"[Hydrogen2026] Baking {size}x{size} dtm.raw "
@@ -238,7 +450,7 @@ def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2,
     # resolution, so it downsampled into pure noise and the loop broke out
     # after one layer -- every setting rendered as flat grey static.
     feature_cells = max(2, round(world / float(feature_blocks)))
-    field = _fbm(work, feature_cells, octaves, persistence, rng)
+    field = _fbm(work, feature_cells, octaves, persistence, rng) ** gamma
     raw_noise = (floor + field * (ceiling - floor)).astype(np.float32)
     grid_size = work
 
@@ -279,13 +491,25 @@ def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2,
               f"({pct:.2f}%) to [{lo:.0f}, {hi:.0f}].")
     smooth_array = np.clip(smooth_float, lo, hi).astype(np.uint16)
 
-    smooth_array.tofile(out_path)
+    write_dtm(out_path, smooth_array)
 
     _write_relief_preview(png_path, smooth_array)
 
     print(f"[Hydrogen2026] dtm.raw baked in {time.time() - start:.2f}s "
           f"(range {smooth_array.min()}-{smooth_array.max()}).")
     return out_path, png_path, smooth_array
+
+
+def write_dtm(path, height):
+    """
+    Writes dtm.raw: little-endian uint16, row-major [z, x], no header.
+
+    Called once when the terrain is first baked and again after the packer has
+    flattened the ground under every lot, so the heightmap the game loads is
+    the one the prefab heights were taken from.
+    """
+    np.ascontiguousarray(height, dtype="<u2").tofile(path)
+    return path
 
 
 def _write_relief_preview(png_path, height, max_px=1600):

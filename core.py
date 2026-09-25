@@ -285,15 +285,18 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
             height_array=height, water_mode=settings.water,
             seed=_stage_seed(seed, SEED_BIOMES))
 
+    with diagnostics.stage("water", size=settings.size):
+        biome_rgb = np.array(Image.open(biome_png).convert("RGB"))
+        # Water is terrain, not a biome colour. Basins are carved into real
+        # lakes here and the flood seeds go into water_info.xml later; dtm.raw
+        # is rewritten so the file on disk holds the carved beds.
+        water, water_seeds = map_generator.carve_water(height, settings.water)
+        map_generator.write_dtm(os.path.join(target, "dtm.raw"), height)
+
     step(3)
     with diagnostics.stage("splats", size=settings.size):
         splat_png = map_generator.generate_splatmaps(
             target, size=settings.size, height_array=height)
-
-    with diagnostics.stage("water-mask", size=settings.size):
-        biome_rgb = np.array(Image.open(biome_png).convert("RGB"))
-        # Water is terrain, not a biome colour: derive the mask from the height.
-        water = map_generator.water_mask_from_height(height, settings.water)
 
     step(4)
     roads = []
@@ -313,7 +316,7 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
         boilerplate.bake_boilerplate(
             target, settings.world_name, size=settings.size,
             height_array=height, water_mask=water, biome_array=biome_rgb,
-            seed=_stage_seed(seed, SEED_SPAWNS))
+            water_seeds=water_seeds, seed=_stage_seed(seed, SEED_SPAWNS))
 
     with diagnostics.stage("overview", size=settings.size):
         # A legible picture of the world, kept out of the world folder.

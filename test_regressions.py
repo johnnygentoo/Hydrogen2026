@@ -476,6 +476,56 @@ def t_preview_not_in_world(tmp):
     assert os.path.exists(os.path.join(cache, "dtm_preview.png"))
 
 
+@test("Default elevation is vanilla-like: lowland median, mountains the exception")
+def t_elevation_calibration(tmp):
+    # Pregen08k01 and Pregen06k01 both sit at a median of 48 blocks. The old
+    # Default band was symmetric over 19-176 and put the median at 98, where a
+    # 160-block tower's roof is clipped by the 256-block sky.
+    _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=0, elev_mode=2, seed=SEED)
+    med = float(np.median(h)) / 256.0
+    assert 35 <= med <= 80, f"Default median terrain is {med:.0f} blocks; vanilla is ~48"
+    _, _, flat = mg.generate_heightmap(tmp, size=SIZE, water_mode=0, elev_mode=0, seed=SEED)
+    fm = float(np.median(flat)) / 256.0
+    assert 35 <= fm <= 60, f"Flat median terrain is {fm:.0f} blocks"
+
+
+@test("lakes are real basins: rim above the surface, bed below, seeds written")
+def t_lakes(tmp):
+    # The Water setting used to shape the heightmap and stop. The game floods
+    # from seeds in water_info.xml (Navezgane: 39 <Water pos="x, y, z"/>, y is
+    # the surface), so without seeds "Lakes" meant dry hollows.
+    size = 2048
+    _, _, h = mg.generate_heightmap(tmp, size=size, water_mode=3, seed=SEED)
+    mask, seeds = mg.carve_water(h, 3)
+    assert mask.any() and seeds, "no lakes were made from a Rivers & Lakes terrain"
+    half = size // 2
+    labels, count = mg._label_runs(mask)
+    levels = {}
+    for x, y, z in seeds:
+        assert h[z + half, x + half] / 256.0 < y, f"seed ({x},{z}) is on dry land"
+        levels.setdefault(int(labels[z + half, x + half]), set()).add(y)
+    for lab, ys in levels.items():
+        assert len(ys) == 1, f"lake {lab} has several surface levels {ys}"
+        comp = labels == lab
+        rim = mg._dilate8(comp) & ~comp
+        y = next(iter(ys))
+        assert h[rim].min() / 256.0 >= y + 1, f"lake {lab} spills over its rim"
+        assert h[comp].max() / 256.0 < y, f"lake {lab} has bed above its surface"
+    boilerplate.generate_water_info(tmp, seeds)
+    text = open(os.path.join(tmp, "water_info.xml")).read()
+    assert text.count("<Water pos=") == len(seeds)
+    assert "<WaterSources>" in text
+
+
+@test("water share tracks the setting, not the elevation band")
+def t_water_share(tmp):
+    # Thresholding a fraction of the height RANGE on lowland-skewed terrain
+    # put 52% of a 'Lakes' map under water. Pregen08k01 is about 6%.
+    _, _, h = mg.generate_heightmap(tmp, size=1024, water_mode=2, elev_mode=2, seed=SEED)
+    share = float(mg.water_mask_from_height(h, 2).mean())
+    assert 0.02 < share < 0.15, f"'Lakes' floods {share:.0%} of the map"
+
+
 @test("the same seed builds the same world")
 def t_seeded(tmp):
     # The seed only reached the packer; terrain, rivers, biomes and spawns came

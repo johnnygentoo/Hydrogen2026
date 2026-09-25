@@ -317,6 +317,32 @@ def check_world(world_dir, deep=True):
         except ET.ParseError as e:
             problems.append(Problem(ERROR, "spawnpoints-malformed", str(e)))
 
+    # --- water seeds ---
+    wp = os.path.join(world_dir, "water_info.xml")
+    if deep and size and os.path.isfile(wp) and os.path.isfile(
+            os.path.join(world_dir, "dtm.raw")):
+        try:
+            seeds = re.findall(r'pos="(-?\d+),\s*(-?\d+),\s*(-?\d+)"',
+                               open(wp, encoding="utf-8-sig").read())
+            dtm_path = os.path.join(world_dir, "dtm.raw")
+            if seeds and os.path.getsize(dtm_path) == size * size * 2:
+                h = np.memmap(dtm_path, dtype=np.uint16, mode="r").reshape(size, size)
+                half = size // 2
+                dry = 0
+                for x, y, z in seeds:
+                    x, y, z = int(x), int(y), int(z)
+                    if not (-half <= x < half and -half <= z < half):
+                        dry += 1
+                    elif int(h[z + half, x + half]) / 256.0 >= y:
+                        dry += 1
+                if dry:
+                    problems.append(Problem(
+                        WARN, "water-seed-on-land",
+                        f"{dry} of {len(seeds)} water seeds sit on terrain at or "
+                        f"above their own surface level; those lakes will not fill."))
+        except Exception as e:
+            problems.append(Problem(WARN, "water-info-unreadable", str(e)))
+
     # --- checksums ---
     cp = os.path.join(world_dir, "checksums.txt")
     if deep and os.path.isfile(cp):
