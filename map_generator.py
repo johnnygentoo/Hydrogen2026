@@ -71,10 +71,11 @@ def _percentile_thresholds(arr, pcts, max_samples=4_000_000):
 
 
 def generate_biomes(world_dir, size=8192, weights=None, height_array=None, water_mode=0,
-                    detail_size=None):
+                    detail_size=None, seed=None):
     """
     Generates an organic, blobby biomes.png by upscaling low-resolution noise.
-    If a height_array is provided, floods the lowest elevations with water.
+    height_array and water_mode are accepted for call-compatibility; water is
+    terrain, not a biome (see BIOME_COLORS).
 
     detail_size decouples the noise grid from the output resolution so a small
     preview shows the same blob scale as the full map. Rendering a 320px preview
@@ -91,7 +92,8 @@ def generate_biomes(world_dir, size=8192, weights=None, height_array=None, water
     print(f"[Hydrogen2026] Baking {size}x{size} biomes.png (water mode {water_mode})...")
 
     grid_size = max(4, round((detail_size or size) / BIOME_CELL_BLOCKS))
-    raw_noise = np.random.randint(0, 255, (grid_size, grid_size), dtype=np.uint8)
+    rng = np.random.default_rng(seed)
+    raw_noise = rng.integers(0, 255, (grid_size, grid_size), dtype=np.uint8)
 
     # Render at the output resolution directly rather than at map scale and
     # downsampling: it is the same picture, but a 16384 world builds a 2048px
@@ -156,13 +158,13 @@ ELEVATION_BANDS = {
 FBM_WORK_RES = 2048
 
 
-def _fbm(work, feature_cells, octaves, persistence):
+def _fbm(work, feature_cells, octaves, persistence, rng):
     """Fractal Brownian motion: stacked noise octaves, 0..1."""
     total = np.zeros((work, work), dtype=np.float32)
     amplitude, norm = 1.0, 0.0
     cells = max(2, feature_cells)
     for _ in range(octaves):
-        noise = np.random.random((cells, cells)).astype(np.float32)
+        noise = rng.random((cells, cells), dtype=np.float32)
         layer = np.array(Image.fromarray(noise, mode="F").resize(
             (work, work), Image.Resampling.BICUBIC))
         total += layer * amplitude
@@ -201,12 +203,17 @@ def water_mask_from_height(height_array, water_mode, basin_blocks=None):
 
 
 def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2,
-                       detail_size=None, preview_dir=None):
+                       detail_size=None, preview_dir=None, seed=None):
     """
     Generates the 16-bit dtm.raw heightmap. If water_mode == 3, carves river
     trenches into the low-resolution grid before upscaling, so the bicubic pass
     turns 1px trenches into wide smooth canyons.
+
+    The same seed gives the same terrain. The noise grids depend on the world
+    size (detail_size), not the output resolution, so a small preview drawn
+    with the full map's seed and detail_size shows the same landforms.
     """
+    rng = np.random.default_rng(seed)
     start = time.time()
     os.makedirs(world_dir, exist_ok=True)
     out_path = os.path.join(world_dir, "dtm.raw")
@@ -231,21 +238,21 @@ def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2,
     # resolution, so it downsampled into pure noise and the loop broke out
     # after one layer -- every setting rendered as flat grey static.
     feature_cells = max(2, round(world / float(feature_blocks)))
-    field = _fbm(work, feature_cells, octaves, persistence)
+    field = _fbm(work, feature_cells, octaves, persistence, rng)
     raw_noise = (floor + field * (ceiling - floor)).astype(np.float32)
     grid_size = work
 
     if water_mode == 3:
         print("[Hydrogen2026] Carving river trenches into heightmap...")
         for _ in range(4):
-            x0, y0 = 0, np.random.randint(0, grid_size)
-            x1, y1 = grid_size - 1, np.random.randint(0, grid_size)
+            x0, y0 = 0, int(rng.integers(0, grid_size))
+            x1, y1 = grid_size - 1, int(rng.integers(0, grid_size))
             dist = int(np.hypot(x1 - x0, y1 - y0)) * 2
             if dist <= 0:
                 continue
             for sx, sy in zip(np.linspace(x0, x1, dist), np.linspace(y0, y1, dist)):
-                ix = int(sx) + np.random.randint(-6, 7)
-                iy = int(sy) + np.random.randint(-6, 7)
+                ix = int(sx) + int(rng.integers(-6, 7))
+                iy = int(sy) + int(rng.integers(-6, 7))
                 if 0 <= ix < grid_size and 0 <= iy < grid_size:
                     # Carve a trench a few cells wide so it survives the upscale
                     # as a river rather than a hairline.

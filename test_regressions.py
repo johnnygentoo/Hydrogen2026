@@ -27,6 +27,8 @@ import worldcheck
 Image.MAX_IMAGE_PIXELS = None
 DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "poi_db.json")
 SIZE = 1024
+# Terrain is seeded so a threshold that passes, passes every time.
+SEED = 20260924
 
 _results = []
 
@@ -42,7 +44,7 @@ def test(name):
 def t_wraparound(tmp):
     for elev in range(5):
         lo, hi = mg.ELEVATION_BANDS[elev][:2]
-        _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=3, elev_mode=elev)
+        _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=3, elev_mode=elev, seed=SEED)
         assert h.max() <= hi + 1, f"elev {elev}: max {h.max()} exceeds band ceiling {hi}"
         assert h.min() >= 0, f"elev {elev}: min {h.min()} is negative"
         # 65535 is the wraparound signature of a negative float cast to uint16
@@ -53,8 +55,8 @@ def t_wraparound(tmp):
 def t_makedirs(tmp):
     fresh = os.path.join(tmp, "never_existed")
     assert not os.path.exists(fresh)
-    _, _, h = mg.generate_heightmap(fresh, size=SIZE)
-    mg.generate_biomes(fresh, size=SIZE, height_array=h)
+    _, _, h = mg.generate_heightmap(fresh, size=SIZE, seed=SEED)
+    mg.generate_biomes(fresh, size=SIZE, height_array=h, seed=SEED)
     mg.generate_splatmaps(fresh, size=SIZE, height_array=h)
     boilerplate.bake_boilerplate(fresh, "x", size=SIZE, height_array=h)
 
@@ -63,7 +65,7 @@ def t_makedirs(tmp):
 def t_elevation(tmp):
     relief = []
     for elev in (0, 2, 4):
-        _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=0, elev_mode=elev)
+        _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=0, elev_mode=elev, seed=SEED)
         relief.append(float(h.max() - h.min()))
     assert relief[0] < relief[1] < relief[2], f"relief not monotonic: {relief}"
     # Flat used the FINEST noise grid, producing a 16-block bump every 32 blocks:
@@ -89,15 +91,15 @@ def t_fbm(tmp):
             (8, 8), Image.Resampling.BOX).resize((n, n), Image.Resampling.BICUBIC))
         return float(np.std(f - coarse))
 
-    one = fine_energy(mg._fbm(256, 4, 1, 0.5))
-    many = fine_energy(mg._fbm(256, 4, 6, 0.55))
+    one = fine_energy(mg._fbm(256, 4, 1, 0.5, np.random.default_rng(SEED)))
+    many = fine_energy(mg._fbm(256, 4, 6, 0.55, np.random.default_rng(SEED)))
     assert many > one * 1.5, \
         f"six octaves ({many:.4f}) add no detail over one ({one:.4f})"
 
 
 @test("splat maps: all four exist, RGBA, splat3 sparse and blue-free")
 def t_splats(tmp):
-    _, _, h = mg.generate_heightmap(tmp, size=SIZE)
+    _, _, h = mg.generate_heightmap(tmp, size=SIZE, seed=SEED)
     mg.generate_splatmaps(tmp, size=SIZE, height_array=h)
     for n in ("splat1", "splat2", "splat3", "splat4"):
         a = np.array(Image.open(os.path.join(tmp, f"{n}.png")))
@@ -120,8 +122,8 @@ def t_biome_palette(tmp):
         f"BIOME_COLORS has non-vanilla values: {mg.BIOME_COLORS}"
     assert "water" not in mg.BIOME_COLORS, "water is not a biome key"
     for wm in (0, 2, 3):
-        _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=wm)
-        bp = mg.generate_biomes(tmp, size=SIZE, height_array=h, water_mode=wm)
+        _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=wm, seed=SEED)
+        bp = mg.generate_biomes(tmp, size=SIZE, height_array=h, water_mode=wm, seed=SEED)
         a = np.array(Image.open(bp).convert("RGB"))
         used = {tuple(int(v) for v in c) for c in np.unique(a.reshape(-1, 3), axis=0)}
         assert used <= vanilla, f"water_mode {wm} produced {used - vanilla}"
@@ -131,8 +133,8 @@ def t_biome_palette(tmp):
 def t_biome_scale(tmp):
     # Vanilla averages 5-7 colour transitions per row sampled at 320px. The
     # original 128-block noise cell measured 232.
-    _, _, h = mg.generate_heightmap(tmp, size=2048, water_mode=3)
-    bp = mg.generate_biomes(tmp, size=2048, height_array=h, water_mode=3)
+    _, _, h = mg.generate_heightmap(tmp, size=2048, water_mode=3, seed=SEED)
+    bp = mg.generate_biomes(tmp, size=2048, height_array=h, water_mode=3, seed=SEED)
     a = np.array(Image.open(bp).convert("RGB").resize((320, 320), Image.Resampling.BOX))
     tr = float(np.mean([(r[:-1] != r[1:]).any(axis=-1).sum() for r in a]))
     assert tr < 40, f"{tr:.0f} transitions/row; vanilla is 5-7"
@@ -140,7 +142,7 @@ def t_biome_scale(tmp):
 
 @test("water mask comes from terrain, and marks basins not single pixels")
 def t_water_mask(tmp):
-    _, _, h = mg.generate_heightmap(tmp, size=1024, water_mode=3)
+    _, _, h = mg.generate_heightmap(tmp, size=1024, water_mode=3, seed=SEED)
     dry = mg.water_mask_from_height(h, 0)
     wet = mg.water_mask_from_height(h, 3)
     assert not dry.any(), "water_mode 0 must produce no water"
@@ -172,7 +174,7 @@ def t_radiation(tmp):
 
 @test("spawnpoints carry real terrain heights, not y=0")
 def t_spawnpoints(tmp):
-    _, _, h = mg.generate_heightmap(tmp, size=SIZE)
+    _, _, h = mg.generate_heightmap(tmp, size=SIZE, seed=SEED)
     boilerplate.generate_spawnpoints(tmp, SIZE, count=15, height_array=h)
     txt = open(os.path.join(tmp, "spawnpoints.xml")).read()
     pts = re.findall(r'position="(-?\d+),([\d.]+),(-?\d+)"', txt)
@@ -249,7 +251,7 @@ def t_no_overlap(tmp):
 
 @test("water mask keeps POIs out of lakes")
 def t_water(tmp):
-    _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=3)
+    _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=3, seed=SEED)
     # Water is terrain below the water level, not a biome colour.
     water = mg.water_mask_from_height(h, 3)
     if not water.any():
@@ -273,8 +275,8 @@ def t_biome_scale_output(tmp):
     # biome map; biome regions are 2048 blocks across so per-block resolution is
     # wasted. Matching that is the single largest load-time win available.
     for world, expect in ((4096, 512), (8192, 1024)):
-        _, _, h = mg.generate_heightmap(tmp, size=world, water_mode=0)
-        bp_path = mg.generate_biomes(tmp, size=world, height_array=h, water_mode=0)
+        _, _, h = mg.generate_heightmap(tmp, size=world, water_mode=0, seed=SEED)
+        bp_path = mg.generate_biomes(tmp, size=world, height_array=h, water_mode=0, seed=SEED)
         w, hh = Image.open(bp_path).size
         assert w == hh == expect, f"{world} world produced a {w}x{hh} biome map"
 
@@ -285,7 +287,7 @@ def t_spawn_avoids_water(tmp):
     # removed from the biome map, that test could never match and spawnpoints
     # silently stopped avoiding water entirely.
     size = 2048
-    _, _, h = mg.generate_heightmap(tmp, size=size, water_mode=3)
+    _, _, h = mg.generate_heightmap(tmp, size=size, water_mode=3, seed=SEED)
     wm = mg.water_mask_from_height(h, 3)
     if not wm.any():
         return
@@ -322,8 +324,8 @@ def t_main_ttw(tmp):
 
 @test("a full bake produces every world file 7DTD expects")
 def t_world_files(tmp):
-    _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=2)
-    bp = mg.generate_biomes(tmp, size=SIZE, height_array=h, water_mode=2)
+    _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=2, seed=SEED)
+    bp = mg.generate_biomes(tmp, size=SIZE, height_array=h, water_mode=2, seed=SEED)
     mg.generate_splatmaps(tmp, size=SIZE, height_array=h)
     rgb = np.array(Image.open(bp).convert("RGB"))
     poi_packer.pack_cities(tmp, map_size=SIZE, poi_db_path=DB, style_preset=3,
@@ -395,8 +397,8 @@ def t_worldcheck_calibration(tmp):
 
 @test("worldcheck passes a freshly generated world")
 def t_worldcheck_clean(tmp):
-    _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=2)
-    bp = mg.generate_biomes(tmp, size=SIZE, height_array=h, water_mode=2)
+    _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=2, seed=SEED)
+    bp = mg.generate_biomes(tmp, size=SIZE, height_array=h, water_mode=2, seed=SEED)
     mg.generate_splatmaps(tmp, size=SIZE, height_array=h)
     rgb = np.array(Image.open(bp).convert("RGB"))
     poi_packer.pack_cities(tmp, map_size=SIZE, poi_db_path=DB, style_preset=3,
@@ -441,8 +443,8 @@ def t_report(tmp):
 
 @test("overview renders water, roads and POI markers, outside the world folder")
 def t_overview(tmp):
-    _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=3)
-    bp = mg.generate_biomes(tmp, size=SIZE, height_array=h, water_mode=3)
+    _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=3, seed=SEED)
+    bp = mg.generate_biomes(tmp, size=SIZE, height_array=h, water_mode=3, seed=SEED)
     rgb = np.array(Image.open(bp).convert("RGB"))
     water = mg.water_mask_from_height(h, 3)
     prefabs = poi_packer.pack_cities(tmp, map_size=SIZE, poi_db_path=DB,
@@ -468,10 +470,29 @@ def t_preview_not_in_world(tmp):
     world = os.path.join(tmp, "world")
     cache = os.path.join(tmp, "cache")
     os.makedirs(world)
-    mg.generate_heightmap(world, size=256, preview_dir=cache)
+    mg.generate_heightmap(world, size=256, preview_dir=cache, seed=SEED)
     assert not os.path.exists(os.path.join(world, "dtm_preview.png")), \
         "the UI preview does not belong in a world folder"
     assert os.path.exists(os.path.join(cache, "dtm_preview.png"))
+
+
+@test("the same seed builds the same world")
+def t_seeded(tmp):
+    # The seed only reached the packer; terrain, rivers, biomes and spawns came
+    # from numpy's unseeded global generator, so no world could be rebuilt.
+    def build(sub):
+        d = os.path.join(tmp, sub)
+        _, _, h = mg.generate_heightmap(d, size=512, water_mode=3, seed=[7, 1])
+        bp = mg.generate_biomes(d, size=512, seed=[7, 2])
+        boilerplate.generate_spawnpoints(d, 512, height_array=h, seed=[7, 3])
+        return (h, np.array(Image.open(bp)),
+                open(os.path.join(d, "spawnpoints.xml")).read())
+    a, b = build("a"), build("b")
+    assert (a[0] == b[0]).all(), "terrain differs between two runs of one seed"
+    assert (a[1] == b[1]).all(), "biomes differ between two runs of one seed"
+    assert a[2] == b[2], "spawnpoints differ between two runs of one seed"
+    _, _, other = mg.generate_heightmap(os.path.join(tmp, "c"), size=512, seed=[8, 1])
+    assert (other != a[0]).any(), "a different seed gave the same terrain"
 
 
 @test("world names that escape the worlds folder are refused")

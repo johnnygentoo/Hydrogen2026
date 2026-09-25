@@ -93,6 +93,7 @@ class BakeResult:
     elapsed: float
     warnings: list = field(default_factory=list)
     overview_png: str = None
+    seed: int = None
 
 
 class BakeCancelled(Exception):
@@ -146,6 +147,22 @@ def validate(settings):
 MAX_POIS = 25000
 
 
+def resolve_seed(settings):
+    """The seed a bake will use: the one asked for, or a fresh one to log."""
+    if settings.seed is not None:
+        return int(settings.seed)
+    return random.SystemRandom().randrange(1 << 31)
+
+
+def _stage_seed(seed, stage):
+    """Independent numpy seed per stage, so changing how much randomness one
+    stage draws cannot reshuffle the next."""
+    return None if seed is None else [int(seed), stage]
+
+
+SEED_TERRAIN, SEED_BIOMES, SEED_SPAWNS = 1, 2, 3
+
+
 def resolve_target(settings):
     if settings.target_pois:
         return settings.target_pois
@@ -175,13 +192,17 @@ def preview_biomes(settings, size=512):
     import tempfile
     scratch = tempfile.mkdtemp(prefix="hydrogen_preview_")
     try:
+        # With a seed set, the preview draws the same noise grids as the bake,
+        # so it shows the same landforms and biome layout at low resolution.
         _, _, h = map_generator.generate_heightmap(
             scratch, size=size, water_mode=settings.water,
-            elev_mode=settings.elevation, detail_size=settings.size)
+            elev_mode=settings.elevation, detail_size=settings.size,
+            seed=_stage_seed(settings.seed, SEED_TERRAIN))
         bp = map_generator.generate_biomes(
             scratch, size=size, weights=dict(settings.biomes),
             height_array=h, water_mode=settings.water,
-            detail_size=settings.size)
+            detail_size=settings.size,
+            seed=_stage_seed(settings.seed, SEED_BIOMES))
         biome = np.array(Image.open(bp).convert("RGB"))
         return h, biome
     finally:
@@ -216,10 +237,18 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
         if on_progress:
             on_progress(i, total, steps[i])
 
+    # Every random choice in the bake derives from this one number, so the
+    # same seed and settings rebuild the same world. It is logged so a world
+    # someone reports can be regenerated.
+    seed = resolve_seed(settings)
+    settings = replace(settings, seed=seed)
+
     diagnostics.reset_stages()
-    log.info("bake start: %s %dx%d preset=%d water=%d elev=%d cities=%d towns=%d",
+    log.info("bake start: %s %dx%d preset=%d water=%d elev=%d cities=%d towns=%d "
+             "seed=%d",
              settings.world_name, settings.size, settings.size, settings.preset,
-             settings.water, settings.elevation, settings.cities, settings.towns)
+             settings.water, settings.elevation, settings.cities, settings.towns,
+             seed)
 
     os.makedirs(target, exist_ok=True)
     marker = os.path.join(target, INCOMPLETE_MARKER)
@@ -246,13 +275,15 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
     with diagnostics.stage("heightmap", size=settings.size, elev=settings.elevation):
         _, dtm_png, height = map_generator.generate_heightmap(
             target, size=settings.size, water_mode=settings.water,
-            elev_mode=settings.elevation, preview_dir=paths.cache_dir())
+            elev_mode=settings.elevation, preview_dir=paths.cache_dir(),
+            seed=_stage_seed(seed, SEED_TERRAIN))
 
     step(2)
     with diagnostics.stage("biomes", size=settings.size):
         biome_png = map_generator.generate_biomes(
             target, size=settings.size, weights=dict(settings.biomes),
-            height_array=height, water_mode=settings.water)
+            height_array=height, water_mode=settings.water,
+            seed=_stage_seed(seed, SEED_BIOMES))
 
     step(3)
     with diagnostics.stage("splats", size=settings.size):
@@ -271,7 +302,7 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
         prefabs = poi_packer.pack_cities(
             target, map_size=settings.size, poi_db_path=poi_db_path,
             style_preset=settings.preset, target_pois=resolve_target(settings),
-            water_mask=water, seed=settings.seed,
+            water_mask=water, seed=seed,
             city_density=settings.cities, town_density=settings.towns,
             road_sink=roads)
         with open(prefabs) as f:
@@ -281,7 +312,8 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
     with diagnostics.stage("world-files", size=settings.size):
         boilerplate.bake_boilerplate(
             target, settings.world_name, size=settings.size,
-            height_array=height, water_mask=water, biome_array=biome_rgb)
+            height_array=height, water_mask=water, biome_array=biome_rgb,
+            seed=_stage_seed(seed, SEED_SPAWNS))
 
     with diagnostics.stage("overview", size=settings.size):
         # A legible picture of the world, kept out of the world folder.
@@ -340,4 +372,5 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
         world_dir=target, biome_png=biome_png, dtm_png=dtm_png,
         splat_png=splat_png, prefabs_xml=prefabs, overview_png=overview_png,
         poi_count=placed,
-        poi_capacity=capacity, elapsed=time.time() - start, warnings=warnings)
+        poi_capacity=capacity, elapsed=time.time() - start, warnings=warnings,
+        seed=seed)

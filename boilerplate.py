@@ -36,7 +36,7 @@ def generate_map_info(world_dir, world_name, size):
 
 
 def generate_spawnpoints(world_dir, size, count=15, height_array=None,
-                         water_mask=None, biome_array=None):
+                         water_mask=None, biome_array=None, seed=None):
     """
     Writes spawnpoints.xml with real terrain heights.
 
@@ -73,12 +73,13 @@ def generate_spawnpoints(world_dir, size, count=15, height_array=None,
         ix = min(n - 1, max(0, int((x + half) * n / size)))
         return bool(water_mask[iz, ix])
 
+    rng = np.random.default_rng(seed)
     picked = []
     attempts = 0
     while len(picked) < count and attempts < count * 200:
         attempts += 1
-        x = int(np.random.randint(-half + margin, half - margin))
-        z = int(np.random.randint(-half + margin, half - margin))
+        x = int(rng.integers(-half + margin, half - margin))
+        z = int(rng.integers(-half + margin, half - margin))
         if is_water(x, z):
             continue
         picked.append((x, z))
@@ -93,7 +94,7 @@ def generate_spawnpoints(world_dir, size, count=15, height_array=None,
         f.write("<spawnpoints>\n")
         for x, z in picked:
             y = surface_y(x, z) + SPAWN_HEIGHT_OFFSET
-            yaw = int(np.random.randint(0, 360))
+            yaw = int(rng.integers(0, 360))
             f.write(f'  <spawnpoint position="{x},{y:.5f},{z}" rotation="0,{yaw},0" />\n')
         f.write("</spawnpoints>\n")
 
@@ -209,12 +210,18 @@ def generate_main_ttw(world_dir, rng=None):
 
 
 def bake_boilerplate(world_dir, world_name, size, height_array=None,
-                     water_mask=None, biome_array=None):
+                     water_mask=None, biome_array=None, seed=None):
+    """
+    Writes every world file that is not terrain or prefabs. seed fixes the
+    spawnpoints; main.ttw's GUID stays random, since it is the world's
+    identity and two worlds from one seed must still be told apart.
+    """
     start = time.time()
     os.makedirs(world_dir, exist_ok=True)
     generate_map_info(world_dir, world_name, size)
     generate_spawnpoints(world_dir, size, height_array=height_array,
-                         water_mask=water_mask, biome_array=biome_array)
+                         water_mask=water_mask, biome_array=biome_array,
+                         seed=seed)
     generate_radiation(world_dir, size)
     generate_water_info(world_dir)
     generate_main_ttw(world_dir)

@@ -8,6 +8,7 @@ actual work lives in core.py, which the GTK front end uses too.
 """
 import os
 import subprocess
+import random
 import sys
 import traceback
 
@@ -657,7 +658,9 @@ class FinishPage(QWizardPage):
 class HydrogenWizard(QWizard):
     def __init__(self):
         super().__init__()
-        self.settings = core.BakeSettings()
+        # A seed per session, so the live preview draws the same landforms and
+        # biome layout the bake will produce.
+        self.settings = core.BakeSettings(seed=random.randrange(1 << 31))
         self.game_dir = None
         self.result_obj = None
 
