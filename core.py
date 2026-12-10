@@ -57,6 +57,8 @@ TRADER_SPACING_LABELS = ["No minimum", "500 blocks", "1000 blocks", "1500 blocks
 TRADER_SPACINGS = [0, 500, 1000, 1500]
 ROADSIDE_LABELS = ["None", "A few", "Many"]
 ROADSIDE_PER_MBLOCK = [0.0, 0.08, 0.2]
+# Where players start; every shipped world uses forest.
+START_BIOME_LABELS = ["Forest (vanilla)", "Burnt Forest", "Desert", "Snow", "Wasteland"]
 BIOME_KEYS = ["forest", "burnt_forest", "desert", "snow", "wasteland"]
 BIOME_DISPLAY = {"forest": "Forest", "burnt_forest": "Burnt Forest",
                  "desert": "Desert", "snow": "Snow", "wasteland": "Wasteland"}
@@ -87,6 +89,7 @@ class BakeSettings:
     # Trader prefab names allowed; None for all.
     trader_names: list = None
     trader_near_spawn: bool = True
+    start_biome: int = 0          # index into BIOME_KEYS
     mod_paths: list = field(default_factory=list)
     # None means "fill whatever the road network can hold". A constant 1500 was
     # far below what a real map carries: the shipped Pregen08k01 has 5302
@@ -394,7 +397,8 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
     roads = poi_packer.RoadNetwork()
     trader_at = []
     plan = town_plan(settings)
-    zone, _ = boilerplate.spawn_zone(biome_rgb)
+    start_biome = _pick(BIOME_KEYS, settings.start_biome)
+    zone, _ = boilerplate.spawn_zone(biome_rgb, start_biome)
     with diagnostics.stage("pack-cities", size=settings.size,
                            preset=settings.preset, pois=len(pois)):
         prefabs = poi_packer.pack_cities(
@@ -427,7 +431,7 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
             water_seeds=water_seeds, seed=_stage_seed(seed, SEED_SPAWNS),
             avoid=_town_mask(settings.size, roads.settlements),
             near=trader_at if plan.traders.near_spawn else None,
-            reach=poi_packer.SPAWN_TRADER_REACH)
+            reach=poi_packer.SPAWN_TRADER_REACH, start_biome=start_biome)
 
     with diagnostics.stage("overview", size=settings.size):
         # A legible picture of the world, kept out of the world folder.

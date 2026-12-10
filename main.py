@@ -93,9 +93,36 @@ class HydrogenWindow(Gtk.ApplicationWindow):
             left_box, "World Size", [str(s) for s in core.WORLD_SIZES],
             core.WORLD_SIZES.index(8192))
         self.elev_combo = self.add_dropdown(left_box, "Landscape / Elevation", ["Flat", "Smooth Hills", "Default", "Mountainous", "Extreme"], 2)
+        self.landform_combo = self.add_dropdown(left_box, "Landform", core.LANDFORM_LABELS, 0)
         self.water_combo = self.add_dropdown(left_box, "Water Bodies", ["None", "Ponds Only", "Lakes", "Rivers & Lakes"], 3)
         self.cities_combo = self.add_dropdown(left_box, "Cities", ["None", "Few", "Default", "Many", "Mega Cities"], 2)
         self.towns_combo = self.add_dropdown(left_box, "Towns", ["None", "Few", "Default", "Many"], 2)
+        self.shape_combo = self.add_dropdown(left_box, "Town Shapes", core.TOWN_SHAPE_LABELS, 0)
+        self.streets_combo = self.add_dropdown(left_box, "Street Layout", core.STREET_LABELS, 0)
+
+        start_title = Gtk.Label(label="Start Position & Traders")
+        start_title.add_css_class("title-2")
+        start_title.set_halign(Gtk.Align.START)
+        start_title.set_margin_top(12)
+        left_box.append(start_title)
+
+        self.start_combo = self.add_dropdown(left_box, "Start Biome", core.START_BIOME_LABELS, 0)
+        self.near_trader_check = Gtk.CheckButton(label="Start within reach of a trader")
+        self.near_trader_check.set_active(True)
+        left_box.append(self.near_trader_check)
+        self.traders_combo = self.add_dropdown(left_box, "Traders in Towns", core.TRADER_COUNT_LABELS, 2)
+        self.trader_place_combo = self.add_dropdown(left_box, "Trader Placement", core.TRADER_PLACE_LABELS, 0)
+        self.trader_spacing_combo = self.add_dropdown(left_box, "Trader Spacing", core.TRADER_SPACING_LABELS, 0)
+        self.roadside_combo = self.add_dropdown(left_box, "Roadside Traders", core.ROADSIDE_LABELS, 0)
+        which = Gtk.Label(label="Which Traders", halign=Gtk.Align.START)
+        left_box.append(which)
+        # Filled from the checked POI folders, and refilled when they change.
+        self.trader_list_box = Gtk.FlowBox()
+        self.trader_list_box.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.trader_list_box.set_max_children_per_line(3)
+        left_box.append(self.trader_list_box)
+        self.trader_checks = {}
+        self.traders_combo.connect("notify::selected", self._trader_sensitivity)
         
         biome_title = Gtk.Label(label="Biome Distribution")
         biome_title.add_css_class("title-2")
@@ -143,8 +170,10 @@ class HydrogenWindow(Gtk.ApplicationWindow):
             for mod in mods:
                 check = Gtk.CheckButton(label=mod["name"])
                 check.set_active(True) # Default load all mods
+                check.connect("toggled", lambda *_: self.refresh_traders())
                 self.mod_checkboxes[mod["path"]] = check
                 self.mod_list_box.append(check)
+        self.refresh_traders()
 
         spacer = Gtk.Box()
         spacer.set_vexpand(True)
@@ -211,6 +240,37 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         parent.append(box)
         return dropdown
 
+    def refresh_traders(self):
+        """One checkbox per trader building in the checked POI folders,
+        keeping whatever was unticked before."""
+        was = {n: c.get_active() for n, c in self.trader_checks.items()}
+        child = self.trader_list_box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.trader_list_box.remove(child)
+            child = nxt
+        self.trader_checks = {}
+        paths_on = [p for p, c in self.mod_checkboxes.items() if c.get_active()]
+        names = core.find_traders(paths_on)
+        if not names:
+            none = Gtk.Label(label="No traders in the checked folders.", halign=Gtk.Align.START)
+            none.add_css_class("dim-label")
+            self.trader_list_box.append(none)
+        for name in names:
+            label = name[7:].capitalize() if name.lower().startswith("trader_") else name
+            check = Gtk.CheckButton(label=label)
+            check.set_tooltip_text(name)
+            check.set_active(was.get(name, True))
+            self.trader_checks[name] = check
+            self.trader_list_box.append(check)
+        self._trader_sensitivity()
+
+    def _trader_sensitivity(self, *_):
+        on = self.traders_combo.get_selected() > 0
+        for w in (self.trader_place_combo, self.trader_spacing_combo,
+                  self.roadside_combo, self.trader_list_box):
+            w.set_sensitive(on)
+
     def on_add_mod_folder_clicked(self, button):
         # Using the modern GTK 4.10+ FileDialog which handles Hyprland portals better
         try:
@@ -225,8 +285,10 @@ class HydrogenWindow(Gtk.ApplicationWindow):
                         mod_name = os.path.basename(folder_path)
                         check = Gtk.CheckButton(label=f"[Custom] {mod_name}")
                         check.set_active(True)
+                        check.connect("toggled", lambda *_: self.refresh_traders())
                         self.mod_checkboxes[folder_path] = check
                         self.mod_list_box.append(check)
+                        self.refresh_traders()
                 except GLib.Error as e:
                     print("Selection cancelled or portal error:", e)
                     
@@ -274,10 +336,27 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         active_mod_paths = [path for path, check in self.mod_checkboxes.items()
                             if check.get_active()]
 
+        ticked = [n for n, c in self.trader_checks.items() if c.get_active()]
+        if self.traders_combo.get_selected() > 0 and self.trader_checks and not ticked:
+            self.status_label.set_label("Tick at least one trader, or set Traders in Towns to None.")
+            button.set_sensitive(True)
+            return
+
         settings = core.BakeSettings(
             world_name=world_name, size=world_size, elevation=elev_mode,
             water=water_mode, preset=style_idx, cities=city_mode,
-            towns=town_mode, biomes=weights, mod_paths=active_mod_paths)
+            towns=town_mode, biomes=weights, mod_paths=active_mod_paths,
+            landform=self.landform_combo.get_selected(),
+            town_shape=self.shape_combo.get_selected(),
+            streets=self.streets_combo.get_selected(),
+            start_biome=self.start_combo.get_selected(),
+            trader_near_spawn=self.near_trader_check.get_active(),
+            traders=self.traders_combo.get_selected(),
+            trader_place=self.trader_place_combo.get_selected(),
+            trader_spacing=self.trader_spacing_combo.get_selected(),
+            roadside_traders=self.roadside_combo.get_selected(),
+            # All ticked means all, including any a later scan turns up.
+            trader_names=None if len(ticked) == len(self.trader_checks) else ticked)
         target_dir = settings.resolved_output_dir()
 
         problems = core.validate(settings)

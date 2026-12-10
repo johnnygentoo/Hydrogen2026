@@ -1189,6 +1189,13 @@ def t_spawn_forest(tmp):
     pts = [(int(x), int(z)) for x, z in re.findall(
         r'position="(-?\d+),[\d.]+,(-?\d+)"', open(os.path.join(tmp, "spawnpoints.xml")).read())]
     assert all(x < -size // 4 for x, _ in pts), "no forest, and players started in wasteland"
+    # A chosen start biome is honoured: the snow strip along the south edge.
+    boilerplate.generate_spawnpoints(tmp, size, height_array=h, biome_array=biome, seed=1,
+                                     start_biome="snow")
+    pts = [(int(x), int(z)) for x, z in re.findall(
+        r'position="(-?\d+),[\d.]+,(-?\d+)"', open(os.path.join(tmp, "spawnpoints.xml")).read())]
+    assert pts and all(z < -size // 4 and x >= -size // 4 for x, z in pts), \
+        "start biome snow ignored"
 
 
 @test("no prefab is sunk into bedrock")

@@ -55,17 +55,19 @@ SPAWN_MAX_RELIEF = 4
 SPAWN_FLAT_RADIUS = 4
 
 
-def spawn_zone(biome_array):
+def spawn_zone(biome_array, prefer="forest"):
     """
     Where players may start: a bool [z, x] map at the biome map's resolution
-    of the first biome in SPAWN_BIOME_ORDER that covers over 1% of the map,
-    and that biome's name; (None, None) if none does.
+    of the `prefer` biome, or failing that the first in SPAWN_BIOME_ORDER,
+    that covers over 1% of the map, and that biome's name; (None, None) if
+    none does.
     """
     from map_generator import BIOME_COLORS
     if biome_array is None:
         return None, None
     b = np.asarray(biome_array)
-    for name in SPAWN_BIOME_ORDER:
+    order = [prefer] + [n for n in SPAWN_BIOME_ORDER if n != prefer]
+    for name in order:
         hit = (b == np.array(BIOME_COLORS[name], dtype=b.dtype)).all(axis=2)
         # A sliver too small to hold a spread of spawnpoints does not count.
         if hit.mean() > 0.01:
@@ -79,7 +81,7 @@ def spawn_count(size):
 
 def generate_spawnpoints(world_dir, size, count=None, height_array=None,
                          water_mask=None, biome_array=None, seed=None, avoid=None,
-                         near=None, reach=None):
+                         near=None, reach=None, start_biome="forest"):
     """
     Writes spawnpoints.xml with real terrain heights, every spawnpoint in
     forest (see SPAWN_BIOME_ORDER), on dry, level ground.
@@ -126,13 +128,13 @@ def generate_spawnpoints(world_dir, size, count=None, height_array=None,
                              max(0, x + half - r):x + half + r + 1]
         return float(patch.max() - patch.min()) <= SPAWN_MAX_RELIEF * DTM_UNITS_PER_BLOCK
 
-    biome_key, name = spawn_zone(biome_array)
+    biome_key, name = spawn_zone(biome_array, start_biome)
     if biome_array is not None:
         if biome_key is None:
             print("[Hydrogen2026] WARNING: no biome covers 1% of the map; "
                   "spawnpoints ignore biome.")
-        elif name != "forest":
-            print(f"[Hydrogen2026] No forest on this map; players start in {name}.")
+        elif name != start_biome:
+            print(f"[Hydrogen2026] No {start_biome} on this map; players start in {name}.")
     near = list(near or [])
 
     def in_reach(x, z):
@@ -312,7 +314,8 @@ def generate_main_ttw(world_dir, rng=None):
 
 def bake_boilerplate(world_dir, world_name, size, height_array=None,
                      water_mask=None, biome_array=None, water_seeds=None,
-                     seed=None, avoid=None, near=None, reach=None):
+                     seed=None, avoid=None, near=None, reach=None,
+                     start_biome="forest"):
     """
     Writes every world file that is not terrain or prefabs. seed fixes the
     spawnpoints; main.ttw's GUID stays random, since it is the world's
@@ -323,7 +326,8 @@ def bake_boilerplate(world_dir, world_name, size, height_array=None,
     generate_map_info(world_dir, world_name, size)
     generate_spawnpoints(world_dir, size, height_array=height_array,
                          water_mask=water_mask, biome_array=biome_array,
-                         seed=seed, avoid=avoid, near=near, reach=reach)
+                         seed=seed, avoid=avoid, near=near, reach=reach,
+                         start_biome=start_biome)
     generate_radiation(world_dir, size)
     generate_water_info(world_dir, water_seeds)
     generate_main_ttw(world_dir)
