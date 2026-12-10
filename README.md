@@ -82,7 +82,10 @@ Worlds are written to:
   million blocks, over 4x vanilla), Chicago (one strict grid) and Wasteland
   (a few sparse ruins).
 - **Cities / Towns** — scale how many settlements each plan lays down. The
-  wizard shows a live estimate of the buildings they hold.
+  wizard shows a live estimate of the buildings they hold. Counts grow with
+  the map's area from 8192 up, so Standard holds vanilla's ~36 POIs per
+  million blocks on a 16384 map (80 settlements) instead of thinning to 16;
+  4096 and 6144 keep vanilla's own small-world counts, which are denser.
 
 ### How towns are built (`towns.py`)
 
@@ -112,6 +115,33 @@ guessed — `biomes.png` uses the exact five-colour palette found in
 Pregen06k/Pregen08k/Navezgane, `checksums.txt` is a CRC32 of each file's bytes,
 the radiation border is one pixel, and spawn heights follow
 `dtm[z,x] / 256 + 1`.
+
+`dtm.raw` runs south to north, but `biomes.png`, `splat3.png` and `splat4.png`
+are stored north-up (row 0 is the north edge). Read that way, all of vanilla's
+splat4 water lies over low ground and its splat3 roads over graded ground,
+so every map image is flipped on the way out.
+
+**Landform** (Landscape page) shapes the terrain: Rolling hills (the classic
+look), Mountain ranges, Mesas (flat-topped tiers with cliffs), Canyons (a
+plateau cut by winding gorges), Craters, or Mixed, which gives each region of
+the map its own. The preview shades the relief so the choice shows.
+
+**Town shapes** and **Street layout** (Towns page) vary the settlements: round,
+long (strung along the highway to the next town), star or sprawling outlines;
+organic, strict-grid or old-town streets (tight blocks at the centre widening
+outwards). Mixed picks for each town separately. Chicago keeps its grid.
+
+**Traders** get their own page: how many (None, Fewer, Vanilla, More), where
+they stand (gateway as vanilla, centre, or mixed), a minimum spacing, lone
+roadside traders on the highways between towns, which trader buildings may
+appear, and whether a trader must be within reach of the start area (vanilla:
+every spawnpoint within ~940 blocks of one). If no town is close enough, a
+trader is added beside the nearest highway in the forest.
+
+Players start in forest, as in every shipped world (all 209 spawnpoints in
+Pregen06k/08k and Navezgane), on dry, level ground outside the towns, about
+one per million blocks, within reach of a trader. A map with no forest falls back to the next-safest
+biome.
 
 Buildings are placed along road kerbs with an occupancy grid, so no two POIs
 overlap, and rotated footprints reserve the correct lot. POIs are kept out of

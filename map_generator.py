@@ -25,6 +25,21 @@ BIOME_COLORS = {
     "wasteland": [255, 168, 0],
 }
 
+# Orientation. dtm.raw and every array in this program are [z, x] with row 0
+# at the SOUTH edge (z = -size/2): sampling Pregen08k01's dtm.raw at its
+# spawnpoints and prefabs matches only that way up. The PNG world maps --
+# biomes.png, splat3.png, splat4.png -- are stored the other way up, row 0 at
+# the NORTH edge. Read north-up, 100% of Pregen08k01/08k02/06k02's splat4
+# water lies on ground below its level (60-76% read south-up), the ground
+# under their splat3 roads is graded smooth (0.03 blocks of step against
+# 0.17), and all 209 vanilla spawnpoints across five worlds fall in forest.
+# Everything written to or read from those PNGs goes through north_up().
+def north_up(a):
+    """Flips a [z, x] array (row 0 south) to image rows (row 0 north), and
+    back: the operation is its own inverse."""
+    return a[::-1]
+
+
 # Water is deliberately absent. It is not a biome: no shipped biomes.png contains
 # a blue pixel. Water comes from terrain sitting below the water level, so the
 # Water Bodies setting shapes the heightmap instead of painting the biome map.
@@ -191,6 +206,97 @@ def _fbm(work, feature_cells, octaves, persistence, rng):
     total /= max(norm, 1e-6)
     lo, hi = float(total.min()), float(total.max())
     return (total - lo) / max(hi - lo, 1e-6)
+
+
+# Landforms: what the noise is shaped into before it becomes heights. Rolling
+# is the plain fractal hills every map had; the rest reshape the same field.
+LANDFORMS = ("rolling", "ranges", "mesas", "canyons", "craters", "mixed")
+MESA_STEPS = 5
+MESA_RISER = 0.22          # share of each step that is cliff, the rest flat top
+CANYON_WIDTH = 0.13        # in ridge-noise units; wider is broader canyons
+CANYON_DEPTH = 0.7         # share of the relief a canyon cuts
+CRATERS_PER_MBLOCK = 0.4
+CRATER_RADIUS = (40, 480)
+# Ranges: spacing (blocks) between neighbouring mountain chains.
+RANGE_SPACING = 1400
+# Mixed: region size (blocks) over which one landform gives way to another.
+MIXED_REGION_BLOCKS = 3000
+
+
+def _smoothstep(e0, e1, x):
+    t = np.clip((x - e0) / (e1 - e0), 0.0, 1.0)
+    return t * t * (3 - 2 * t)
+
+
+def _norm01(a):
+    lo, hi = float(a.min()), float(a.max())
+    return ((a - lo) / max(hi - lo, 1e-6)).astype(np.float32)
+
+
+def shape_landform(field, landform, world, feature_cells, octaves, persistence, rng):
+    """
+    Reshapes a 0..1 fractal field (work x work, spanning `world` blocks) into
+    a landform, still 0..1:
+
+      ranges   ridged noise: long mountain chains with valleys between
+      mesas    the hills cut into MESA_STEPS flat-topped tiers with cliffs
+      canyons  a high plateau cut by a winding network of narrow canyons
+      craters  rolling ground pocked with bowl craters and raised rims
+      mixed    all of the above, region by region
+    """
+    work = field.shape[0]
+    if landform == "rolling":
+        return field
+    if landform == "ranges":
+        cells = max(2, round(world / float(RANGE_SPACING)))
+        r = _fbm(work, cells, 3, 0.35, rng)
+        crest = 1.0 - np.abs(2.0 * r - 1.0)              # 1 along each chain's spine
+        rough = _fbm(work, cells * 4, max(2, octaves - 2), persistence, rng)
+        ridge = crest ** 1.15 * (0.75 + 0.25 * rough)
+        return _norm01(0.25 * field + 0.75 * ridge)
+    if landform == "mesas":
+        t = field * MESA_STEPS
+        step = np.floor(t)
+        frac = t - step
+        rise = _smoothstep(1.0 - MESA_RISER, 1.0, frac)
+        return _norm01(np.minimum(step + rise, MESA_STEPS) / MESA_STEPS)
+    if landform == "canyons":
+        n = _fbm(work, max(2, feature_cells * 2), 3, 0.4, rng)
+        channel = np.abs(2.0 * n - 1.0)           # 0 along the network's lines
+        cut = 1.0 - _smoothstep(0.0, CANYON_WIDTH, channel)
+        plateau = 0.6 + 0.4 * field
+        return _norm01(plateau * (1.0 - CANYON_DEPTH * cut))
+    if landform == "craters":
+        out = field.copy()
+        count = int(max(3, round(CRATERS_PER_MBLOCK * world * world / 1e6)))
+        scale = work / float(world)
+        yy, xx = np.mgrid[0:work, 0:work]
+        lo_r, hi_r = CRATER_RADIUS
+        for _ in range(count):
+            rb = float(np.exp(rng.uniform(np.log(lo_r), np.log(hi_r))))
+            r = rb * scale
+            cx, cz = rng.uniform(0, work), rng.uniform(0, work)
+            depth = 0.08 + 0.22 * (rb - lo_r) / (hi_r - lo_r)
+            ext = int(r * 1.8) + 2
+            x0, x1 = max(0, int(cx) - ext), min(work, int(cx) + ext)
+            z0, z1 = max(0, int(cz) - ext), min(work, int(cz) + ext)
+            if x1 <= x0 or z1 <= z0:
+                continue
+            d = np.hypot(xx[z0:z1, x0:x1] - cx, yy[z0:z1, x0:x1] - cz) / max(r, 0.5)
+            bowl = np.where(d < 1.0, -depth * (1.0 - d * d), 0.0)
+            rim = 0.35 * depth * np.exp(-((d - 1.0) / 0.3) ** 2)
+            out[z0:z1, x0:x1] += (bowl + rim).astype(np.float32)
+        return _norm01(out)
+    if landform == "mixed":
+        kinds = LANDFORMS[:-1]
+        shaped = [shape_landform(field, k, world, feature_cells, octaves, persistence, rng)
+                  for k in kinds]
+        cells = max(2, round(world / float(MIXED_REGION_BLOCKS)))
+        weights = np.stack([_fbm(work, cells, 2, 0.4, rng) for _ in kinds])
+        weights = np.exp((weights - weights.max(axis=0)) * 12.0)
+        weights /= weights.sum(axis=0)
+        return _norm01(np.einsum("kij,kij->ij", weights, np.stack(shaped)))
+    raise ValueError(f"unknown landform {landform!r}")
 
 
 def water_mask_from_height(height_array, water_mode, basin_blocks=None):
@@ -732,7 +838,7 @@ def carve_water(height, water_mode, basin_blocks=None, seed=None):
 
 
 def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2,
-                       detail_size=None, preview_dir=None, seed=None):
+                       detail_size=None, preview_dir=None, seed=None, landform="rolling"):
     """
     Generates the 16-bit dtm.raw heightmap: the dry land only. Lakes and
     rivers are cut into it afterwards by carve_water, which needs the
@@ -769,6 +875,16 @@ def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2,
     # after one layer -- every setting rendered as flat grey static.
     feature_cells = max(2, round(world / float(feature_blocks)))
     field = _fbm(work, feature_cells, octaves, persistence, rng) ** gamma
+    if landform != "rolling":
+        # Its own stream, so Rolling stays the same world it always was for
+        # a seed, and a preview at low resolution (where _fbm stops early and
+        # draws fewer numbers) still matches the full bake's landforms.
+        try:
+            shape_rng = np.random.default_rng(rng.bit_generator.seed_seq.spawn(1)[0])
+        except AttributeError:
+            shape_rng = np.random.default_rng()
+        field = shape_landform(field, landform, world, feature_cells, octaves,
+                               persistence, shape_rng)
     raw_noise = (floor + field * (ceiling - floor)).astype(np.float32)
 
     smooth_img = Image.fromarray(raw_noise, mode="F").resize(
@@ -904,6 +1020,11 @@ def generate_splatmaps(world_dir, size, height_array=None, roads=None,
         del arr
         return path
 
+    # The roads were drawn at (x + half, z + half), south-up; the file is
+    # north-up (see north_up). Written as drawn, every road landed mirrored
+    # north-south across the map from the ground graded for it.
+    road8 = north_up(road8)
+
     def fill_splat3(arr):
         arr[:, :, 0] = road8   # asphalt
         arr[:, :, 3] = road8   # coverage/alpha
@@ -913,7 +1034,7 @@ def generate_splatmaps(world_dir, size, height_array=None, roads=None,
     splat3_path = write("splat3", fill_splat3)
     def fill_splat4(arr):
         if water_levels is not None:
-            arr[:, :, 2] = water_levels   # surface height; R, G, A stay 0
+            arr[:, :, 2] = north_up(water_levels)   # surface height; R, G, A stay 0
 
     write("splat4", fill_splat4)
 

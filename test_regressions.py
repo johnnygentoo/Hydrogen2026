@@ -17,6 +17,7 @@ from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import boilerplate
+import towns
 import diagnostics
 import map_generator as mg
 import overview
@@ -547,7 +548,8 @@ def t_road_splat(tmp):
     _, _, h = mg.generate_heightmap(tmp, size=SIZE, water_mode=0, elev_mode=4, seed=SEED)
     roads = [[(-300, -300), (300, 300)], [(-400, 200), (400, 200)]]
     mg.generate_splatmaps(tmp, size=SIZE, height_array=h, roads=roads)
-    s3 = np.array(Image.open(os.path.join(tmp, "splat3.png")))
+    # splat3 is north-up: world z maps to image row SIZE-1-(z+half).
+    s3 = mg.north_up(np.array(Image.open(os.path.join(tmp, "splat3.png"))))
     half = SIZE // 2
     for x, z in ((0, 0), (0, 200), (250, 200), (-200, -200)):
         px = s3[z + half, x + half]
@@ -897,7 +899,7 @@ def t_splat4_water(tmp):
     s4 = np.array(Image.open(os.path.join(tmp, "splat4.png")))
     assert s4.shape == (size, size, 4)
     assert not s4[:, :, [0, 1, 3]].any(), "splat4 R, G and A must stay 0"
-    blue = s4[:, :, 2]
+    blue = mg.north_up(s4[:, :, 2])   # the file is north-up
     assert ((blue > 0) == mask).all(), "splat4 water differs from the water mask"
     assert (h[mask] / 256.0 < blue[mask]).all(), "splat4 marks water on dry ground"
     half = size // 2
@@ -1004,12 +1006,189 @@ def t_traders(tmp):
             f"a {s.kind.name}'s trader is {to_gate:.0f} from its gateway, {to_centre:.0f} from its centre"
 
 
+@test("every landform bakes inside its elevation band and keeps its character")
+def t_landforms(tmp):
+    import map_generator as m
+    stats = {}
+    for lf in m.LANDFORMS:
+        _, _, h = m.generate_heightmap(tmp, size=512, elev_mode=2, detail_size=8192,
+                                       seed=[SEED], landform=lf)
+        lo, hi = m.ELEVATION_BANDS[2][:2]
+        assert h.dtype == np.uint16 and lo <= h.min() and h.max() <= hi, lf
+        b = h / 256.0
+        gz, gx = np.gradient(b)
+        stats[lf] = float((np.abs(gx) + np.abs(gz) < 0.6).mean())
+        _, _, h2 = m.generate_heightmap(tmp, size=512, elev_mode=2, detail_size=8192,
+                                        seed=[SEED], landform=lf)
+        assert (h == h2).all(), f"{lf} is not reproducible from its seed"
+    # Mesas are mostly flat tops; canyon country is mostly plateau.
+    assert stats["mesas"] > stats["rolling"] + 0.15, stats
+    assert stats["canyons"] > stats["rolling"], stats
+    # Rolling is the terrain every seed always made.
+    _, _, plain = m.generate_heightmap(tmp, size=512, elev_mode=2, detail_size=8192,
+                                       seed=[SEED])
+    _, _, roll = m.generate_heightmap(tmp, size=512, elev_mode=2, detail_size=8192,
+                                      seed=[SEED], landform="rolling")
+    assert (plain == roll).all()
+
+
+@test("town shapes: long towns run along their highway, old towns tighten at the centre")
+def t_town_shapes(tmp):
+    import random as _r
+    kind, tier = towns.KINDS["city"], towns.Tier(1, 1.0, 0.5)
+    areas = {}
+    for shape in towns.TOWN_SHAPES:
+        s = towns.lay_out_settlement(_r.Random(3), kind, tier, (0, 0), 8192, shape=shape,
+                                     streets="organic", toward=0.0)
+        assert s.blocks, shape
+        core_blocks = [b for b in s.blocks if not b.outskirt]
+        areas[shape] = sum((b.x1 - b.x0) * (b.z1 - b.z0) for b in core_blocks)
+        if shape == "long":
+            xs = [x for b in core_blocks for x in (b.x0, b.x1)]
+            zs = [z for b in core_blocks for z in (b.z0, b.z1)]
+            assert (max(xs) - min(xs)) > 1.8 * (max(zs) - min(zs)), "long town is not long"
+    # Shapes change the outline, not how much town there is.
+    lo, hi = min(areas.values()), max(areas.values())
+    assert hi < 1.8 * lo, areas
+    s = towns.lay_out_settlement(_r.Random(3), kind, tier, (0, 0), 8192, shape="round",
+                                 streets="oldtown")
+    # z depth: superblocks only ever join blocks along x.
+    widths = sorted((np.hypot((b.x0 + b.x1) / 2, (b.z0 + b.z1) / 2), b.z1 - b.z0)
+                    for b in s.blocks if not b.outskirt)
+    k = max(1, len(widths) // 4)
+    inner = np.mean([w for _, w in widths[:k]])
+    outer = np.mean([w for _, w in widths[-k:]])
+    assert inner < 0.8 * outer, f"old town blocks {inner:.0f} at the centre, {outer:.0f} outside"
+
+
+def _pack_traders(tmp, h, plan, **kw):
+    sink = poi_packer.RoadNetwork()
+    at = []
+    path = poi_packer.pack_cities(tmp, map_size=4096, poi_db_path=DB, seed=4,
+                                  height_array=h, road_sink=sink, wilderness_pois=0,
+                                  plan=plan, trader_sink=at, **kw)
+    names = re.findall(r'name="([^"]*[Tt]rader[^"]*)"', open(path).read())
+    return names, at, sink
+
+
+@test("trader controls: none, which ones, spacing, centre, roadside")
+def t_trader_controls(tmp):
+    _, _, h0 = mg.generate_heightmap(tmp, size=4096, water_mode=0, elev_mode=0, seed=SEED)
+
+    def plan(**tp):
+        p = towns.plan_for_preset(0, 4096)
+        p.traders = towns.TraderPlan(**tp)
+        return p
+    names, at, _ = _pack_traders(tmp, h0.copy(), plan(count="none"))
+    assert not names, f"{len(names)} traders with traders set to none"
+    names, at, _ = _pack_traders(tmp, h0.copy(), plan(names=("trader_jen",)))
+    assert names and set(names) == {"trader_jen"}, set(names)
+    names, at, _ = _pack_traders(tmp, h0.copy(), plan(count="more", spacing=700))
+    d = [np.hypot(a[0] - b[0], a[1] - b[1]) for i, a in enumerate(at) for b in at[i + 1:]]
+    assert len(at) >= 2 and min(d) >= 700, f"traders {min(d):.0f} apart under a 700 rule"
+    names, at, sink = _pack_traders(tmp, h0.copy(), plan(placement="centre"))
+    for s in sink.settlements:
+        if s.kind.trader and len(s.blocks) > 6:
+            near = min(np.hypot(t[0] - s.centre[0], t[1] - s.centre[1]) for t in at)
+            assert near < max(250, s.radius * 0.6), f"{s.kind.name} trader {near:.0f} from centre"
+    # A 4096 map's highways are short and every village has a trader, so
+    # there is only room by the roadside once villages go without.
+    base, _, _ = _pack_traders(tmp, h0.copy(), plan(count="fewer"))
+    more, at, sink = _pack_traders(tmp, h0.copy(), plan(count="fewer", roadside=1.0))
+    assert len(more) > len(base), "roadside traders added nothing"
+
+
+@test("players start within reach of a trader; one is added if no town is near")
+def t_starter_trader(tmp):
+    _, _, h = mg.generate_heightmap(tmp, size=4096, water_mode=0, elev_mode=0, seed=SEED)
+    p = towns.plan_for_preset(0, 4096)
+    # A start zone in the far north-west corner, where no town is planned.
+    zone = np.zeros((128, 128), dtype=bool)
+    zone[96:124, 4:32] = True
+    p.traders = towns.TraderPlan(near_spawn=True)
+    names, at, sink = _pack_traders(tmp, h, p, start_zone=zone, spawn_wanted=15)
+    cell = 4096 / 128
+    zx, zz = (18 * cell - 2048), (110 * cell - 2048)
+    near = min(np.hypot(t[0] - zx, t[1] - zz) for t in at)
+    assert near <= poi_packer.SPAWN_TRADER_REACH + 300, f"nearest trader {near:.0f} from the start"
+    # And the spawnpoints use it.
+    biome = np.zeros((128, 128, 3), dtype=np.uint8)
+    biome[:, :] = mg.BIOME_COLORS["wasteland"]
+    biome[zone] = mg.BIOME_COLORS["forest"]
+    boilerplate.generate_spawnpoints(tmp, 4096, count=10, height_array=h, biome_array=biome,
+                                     seed=2, near=at, reach=poi_packer.SPAWN_TRADER_REACH)
+    pts = [(int(x), int(z)) for x, z in re.findall(
+        r'position="(-?\d+),[\d.]+,(-?\d+)"', open(os.path.join(tmp, "spawnpoints.xml")).read())]
+    far = [q for q in pts if min(np.hypot(q[0] - t[0], q[1] - t[1]) for t in at)
+           > poi_packer.SPAWN_TRADER_REACH]
+    assert pts and not far, f"{len(far)} of {len(pts)} spawnpoints out of a trader's reach"
+
+
 @test("Standard lands on vanilla's density")
 def t_standard_density(tmp):
     import core
     st = core.BakeSettings(size=8192, preset=0, mod_paths=["x"], seed=5)
     per = core.estimate_poi_capacity(st) / (8192 * 8192 / 1e6)
     assert 28 < per < 45, f"Standard estimates {per:.1f} POIs per million blocks; vanilla 36"
+
+
+@test("settlement counts grow with map area, so big maps keep their density")
+def t_area_counts(tmp):
+    # Vanilla's counts stop growing at its large class, so a 16384 map had
+    # 26 settlements to 8192's 20 on four times the ground: 16 POIs per
+    # million blocks against 36.
+    import core, towns
+    def total(size):
+        return sum(t.count for t in towns.plan_for_preset(0, size).tiers.values())
+    assert total(16384) >= 3.5 * total(8192), \
+        f"16384 has {total(16384)} settlements to 8192's {total(8192)}"
+    # Small maps keep vanilla's own (denser) counts rather than shrinking.
+    v = towns.vanilla_counts(4096)
+    assert total(4096) == sum(v.values()), "a 4096 map lost settlements"
+    per = {s: core.estimate_poi_capacity(core.BakeSettings(
+        size=s, preset=0, mod_paths=["x"], seed=5)) / (s * s / 1e6) for s in (8192, 16384)}
+    assert per[16384] > 0.8 * per[8192], f"density falls off with size: {per}"
+
+
+@test("world PNGs are north-up: a road in the north is in the image's top half")
+def t_north_up(tmp):
+    # dtm.raw's row 0 is the south edge; biomes/splat3/splat4 are stored with
+    # row 0 at the north edge (vanilla's splat4 water lies 100% over low
+    # ground read that way, 60-76% the other). Written south-up, every road
+    # and lake landed mirrored north-south from the ground made for it.
+    size = 512
+    roads = [[(-200, 180), (200, 180)]]          # z = +180: well north
+    levels = np.zeros((size, size), dtype=np.uint8)
+    levels[size // 2 + 150:size // 2 + 170, 100:140] = 30   # water north too
+    mg.generate_splatmaps(tmp, size=size, roads=roads, water_levels=levels)
+    s3 = np.array(Image.open(os.path.join(tmp, "splat3.png")))[:, :, 3]
+    s4 = np.array(Image.open(os.path.join(tmp, "splat4.png")))[:, :, 2]
+    top, bottom = slice(0, size // 2), slice(size // 2, size)
+    assert s3[top].any() and not s3[bottom].any(), "a north road was drawn in the south"
+    assert s4[top].any() and not s4[bottom].any(), "north water was drawn in the south"
+
+
+@test("players start in forest, as in every shipped world")
+def t_spawn_forest(tmp):
+    # All 209 spawnpoints in five shipped worlds are in forest. Ours were
+    # drawn anywhere, and a Flat world put a new player in the death zones.
+    size = 2048
+    h = np.full((size, size), 40 * 256, dtype=np.uint16)
+    biome = np.zeros((256, 256, 3), dtype=np.uint8)
+    biome[:, :] = mg.BIOME_COLORS["wasteland"]
+    biome[:, :64] = mg.BIOME_COLORS["forest"]      # the west quarter, [z, x]
+    biome[:64, 64:] = mg.BIOME_COLORS["snow"]
+    boilerplate.generate_spawnpoints(tmp, size, height_array=h, biome_array=biome, seed=1)
+    pts = [(int(x), int(z)) for x, z in re.findall(
+        r'position="(-?\d+),[\d.]+,(-?\d+)"', open(os.path.join(tmp, "spawnpoints.xml")).read())]
+    assert len(pts) >= 15, f"only {len(pts)} spawnpoints"
+    assert all(x < -size // 4 for x, _ in pts), "a spawnpoint is outside the forest"
+    # No forest at all: the next-safest biome, never the wasteland.
+    biome[:, :64] = mg.BIOME_COLORS["burnt_forest"]
+    boilerplate.generate_spawnpoints(tmp, size, height_array=h, biome_array=biome, seed=1)
+    pts = [(int(x), int(z)) for x, z in re.findall(
+        r'position="(-?\d+),[\d.]+,(-?\d+)"', open(os.path.join(tmp, "spawnpoints.xml")).read())]
+    assert all(x < -size // 4 for x, _ in pts), "no forest, and players started in wasteland"
 
 
 @test("no prefab is sunk into bedrock")

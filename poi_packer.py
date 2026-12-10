@@ -1,5 +1,6 @@
 import os
 import json
+import math
 import random
 import time
 import numpy as np
@@ -382,6 +383,24 @@ def build_road_network(map_size, style_preset, rng, city_density=2, town_density
 
 # A causeway stands this many blocks wide either side of the road surface.
 CAUSEWAY_SHOULDER = 3
+
+# Lone traders. Roadside ones keep at least ROADSIDE_SPACING (vanilla's closest
+# pair, in Pregen08k02, is 463 apart) from every other
+# trader and stand this far clear of any town's outer edge.
+ROADSIDE_SPACING = 500
+ROADSIDE_TOWN_CLEARANCE = 200
+ROADSIDE_STEP = 160
+# Players start within reach of a trader: in Pregen06k01-08k02 every one of
+# 201 spawnpoints is within 940 blocks of one (median 420-680).
+SPAWN_TRADER_REACH = 900
+# Starter traders are added until this much of the start zone (blocks^2,
+# per spawnpoint wanted) lies within reach, or STARTER_TRADERS_MAX are in.
+STARTER_AREA_PER_SPAWN = 40000
+STARTER_TRADERS_MAX = 6
+# How far from the point it wants a lone trader may look for flat ground,
+# and how near a highway it must be to stand beside it instead.
+LONE_SEARCH = 240
+LONE_ROAD_SNAP = 400
 
 
 def build_crossings(height, water_mask, water_levels, roads):
@@ -826,7 +845,8 @@ def settle_terrain(height, lots, fixed_extra=None, frozen=None):
 def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_preset=0,
                 target_pois=None, water_mask=None, seed=None,
                 city_density=2, town_density=2, wilderness_pois=None,
-                road_sink=None, height_array=None, plan=None, water_levels=None):
+                road_sink=None, height_array=None, plan=None, water_levels=None,
+                start_zone=None, spawn_wanted=None, trader_sink=None):
     """
     Lays out the settlements, fills them with buildings, scatters the
     wilderness, and writes prefabs.xml.
@@ -855,6 +875,11 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
 
     water_levels, carve_water's uint8 level map, is updated in place along
     with water_mask where a highway crosses water on a causeway.
+
+    start_zone, a bool [z, x] map (any resolution) of where players may
+    start, and spawn_wanted, how many spawnpoints, let plan.traders.near_spawn
+    add traders until enough of the start zone is within reach of one.
+    trader_sink, if given, receives every trader's centre (x, z).
     """
     start = time.time()
     rng = random.Random(seed)
@@ -875,10 +900,22 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
     def is_trader(p):
         return "trader" in p.get("tags", []) or "trader" in p["name"].lower()
 
+    tplan = plan.traders
     traders = [p for p in valid if is_trader(p)]
     regular = [p for p in valid if not is_trader(p)] or valid
+    if tplan.names is not None:
+        allowed = {n.lower() for n in tplan.names}
+        picked = [p for p in traders if p["name"].lower() in allowed]
+        if not picked and tplan.names:
+            print("[Hydrogen2026] WARNING: none of the chosen traders is in the "
+                  "building database; using all of them.")
+        traders = picked if (picked or not tplan.names) else traders
+    if tplan.count == "none":
+        traders = []
     uses = {}
     trader_pool = towns.Pool(traders, uses)
+    trader_names = {p["name"] for p in traders}
+    trader_at = []
 
     if wilderness_pois is None:
         wilderness_pois = int(plan.wilderness * (map_size ** 2) / 1e6)
@@ -951,9 +988,15 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
     placed = []
     c = towns.CLEARANCE
 
-    def try_place(poi, x, z, rot):
+    def try_place(poi, x, z, rot, spacing=None):
         x, z = int(x), int(z)
         fx, fz = footprint(poi, rot)
+        trader = poi["name"] in trader_names
+        if trader:
+            gap = tplan.spacing if spacing is None else spacing
+            mx, mz = x + fx / 2, z + fz / 2
+            if gap and any(math.hypot(mx - tx, mz - tz) < gap for tx, tz in trader_at):
+                return False
         if not grid.can_place(x - c, z - c, fx + 2 * c, fz + 2 * c):
             return False
         if blocked_by_water(x, z, fx, fz):
@@ -962,7 +1005,71 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
             return False
         grid.place(x, z, fx, fz)
         placed.append((poi["name"], x, z, rot, fx, fz))
+        if trader:
+            trader_at.append((x + fx / 2, z + fz / 2))
         return True
+
+    highways = [roads[i] for i in range(roads.trunk_count)]
+
+    def nearest_highway(x, z, within):
+        """(point on a highway nearest (x, z), the road's direction there as a
+        unit vector, its half-width), or None if none is within reach."""
+        best, best_d = None, within
+        for i, line in enumerate(highways):
+            for (ax, az), (bx, bz) in zip(line, line[1:]):
+                dx, dz = bx - ax, bz - az
+                ll = dx * dx + dz * dz
+                if ll == 0:
+                    continue
+                t = max(0.0, min(1.0, ((x - ax) * dx + (z - az) * dz) / ll))
+                px, pz = ax + t * dx, az + t * dz
+                d = math.hypot(x - px, z - pz)
+                if d < best_d:
+                    norm = math.sqrt(ll)
+                    best, best_d = ((px, pz), (dx / norm, dz / norm), roads.half_width(i)), d
+        return best
+
+    def place_lone_trader(x, z, spacing=None, road=True):
+        """A trader on its own near (x, z): beside the nearest highway, its
+        front to the road, when one passes close; otherwise on open ground
+        nearby. Returns True if one went down."""
+        if not len(trader_pool):
+            return False
+        poi = trader_pool.pick(rng, 999, 999)
+        if poi is None:
+            return False
+        hw = nearest_highway(x, z, LONE_ROAD_SNAP) if road else None
+        tries = []
+        if hw is not None:
+            (px, pz), (ux, uz), half_w = hw
+            for along in (0, 40, -40, 80, -80, 140, -140, 200, -200):
+                for side in (1, -1):
+                    rx, rz = px + ux * along, pz + uz * along
+                    # Buildings face the four compass points only, so the lot
+                    # stands square to whichever axis the road mostly crosses.
+                    if abs(uz) >= abs(ux):      # road runs north-south: lot east/west
+                        rot = 3 if side > 0 else 1   # front toward the road
+                        fx, fz = footprint(poi, rot)
+                        cx, cz = rx + side * (half_w + 3 + fx / 2), rz
+                    else:                       # road runs east-west: lot north/south
+                        rot = 0 if side > 0 else 2
+                        fx, fz = footprint(poi, rot)
+                        cx, cz = rx, rz + side * (half_w + 3 + fz / 2)
+                    tries.append((cx, cz, rot))
+        else:
+            for r in range(0, LONE_SEARCH + 1, 40):
+                ring = max(1, r // 20)
+                for k in range(ring):
+                    a = 2 * math.pi * k / ring
+                    tries.append((x + r * math.cos(a), z + r * math.sin(a), rng.randint(0, 3)))
+        for cx, cz, rot in tries:
+            fx, fz = footprint(poi, rot)
+            if abs(cx) > half - 96 or abs(cz) > half - 96:
+                continue
+            if try_place(poi, cx - fx / 2, cz - fz / 2, rot, spacing):
+                trader_pool.uses[poi["name"]] = trader_pool.uses.get(poi["name"], 0) + 1
+                return True
+        return False
 
     # --- Towns: every settlement, largest first ---
     for st in settlements:
@@ -970,8 +1077,83 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
         if budget is not None and budget <= 0:
             break
         pools = towns.district_pools(regular, st.kind, uses, plan.tags)
-        towns.fill_settlement(rng, st, pools, try_place, traders=trader_pool, budget=budget)
+        towns.fill_settlement(rng, st, pools, try_place, traders=trader_pool, budget=budget,
+                              trader_plan=tplan)
     in_town = len(placed)
+    town_traders = len(trader_at)
+
+    # --- Roadside traders: alone on the highways between towns ---
+    roadside = 0
+    want_roadside = int(round(tplan.roadside * map_size * map_size / 1e6))
+    if want_roadside and highways and len(trader_pool):
+        spots = []
+        for line in highways:
+            for (ax, az), (bx, bz) in zip(line, line[1:]):
+                n = max(1, int(math.hypot(bx - ax, bz - az) // ROADSIDE_STEP))
+                spots += [(ax + (bx - ax) * k / n, az + (bz - az) * k / n) for k in range(n)]
+        rng.shuffle(spots)
+        clear = [(st.centre, st.radius * st.outskirt_scale + ROADSIDE_TOWN_CLEARANCE)
+                 for st in settlements]
+        for x, z in spots:
+            if roadside >= want_roadside:
+                break
+            if any(math.hypot(x - cx, z - cz) < r for (cx, cz), r in clear):
+                continue
+            if any(math.hypot(x - tx, z - tz) < max(tplan.spacing, ROADSIDE_SPACING)
+                   for tx, tz in trader_at):
+                continue
+            if place_lone_trader(x, z, spacing=max(tplan.spacing, ROADSIDE_SPACING)):
+                roadside += 1
+
+    # --- Starter traders: within reach of where players spawn ---
+    starters = 0
+    if tplan.near_spawn and start_zone is not None and len(trader_pool):
+        zone = np.asarray(start_zone, dtype=bool)
+        n = zone.shape[0]
+        cell = map_size / float(n)
+        coords = (np.arange(n) + 0.5) * cell - half
+        gz, gx = np.meshgrid(coords, coords, indexing="ij")
+        # Start where a party can fan out: not on the zone's ragged edge.
+        inner = zone.copy()
+        for _ in range(max(1, int(round(200 / cell)))):
+            inner = map_generator._erode4(inner) if inner.any() else inner
+        if not inner.any():
+            inner = zone
+        want_area = STARTER_AREA_PER_SPAWN * max(1, spawn_wanted or 1)
+        want_area = min(want_area, 0.5 * float(zone.sum()) * cell * cell)
+        for _ in range(STARTER_TRADERS_MAX * 3):
+            if starters >= STARTER_TRADERS_MAX:
+                break
+            if trader_at:
+                t = np.asarray(trader_at)
+                d = np.full(zone.shape, np.inf, dtype=np.float32)
+                for tx, tz in t:
+                    np.minimum(d, np.hypot(gx - tx, gz - tz), out=d)
+            else:
+                d = np.full(zone.shape, np.inf, dtype=np.float32)
+            covered = float((zone & (d <= SPAWN_TRADER_REACH)).sum()) * cell * cell
+            if covered >= want_area:
+                break
+            # The open start ground furthest from any trader, but not so far
+            # in that a trader there would reach only forest edge.
+            score = np.where(inner, np.minimum(d, 2 * SPAWN_TRADER_REACH), -1)
+            k = int(np.argmax(score))
+            if score.flat[k] < 0:
+                break
+            x, z = float(gx.flat[k]), float(gz.flat[k])
+            if place_lone_trader(x, z) or place_lone_trader(x, z, road=False):
+                starters += 1
+            else:
+                # Nothing fits there; never ask for that spot again.
+                r = int(LONE_SEARCH / cell) + 1
+                iz, ix = divmod(k, n)
+                inner[max(0, iz - r):iz + r + 1, max(0, ix - r):ix + r + 1] = False
+                if not inner.any():
+                    break
+    if trader_sink is not None:
+        trader_sink.extend(trader_at)
+    print(f"[Hydrogen2026] Traders: {town_traders} in towns, {roadside} by the roadside, "
+          f"{starters} added near the start area.")
 
     # --- Wilderness pass ---
     # Town lots alone leave a dead ring around every map: measured p95 radial

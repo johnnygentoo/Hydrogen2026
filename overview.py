@@ -49,14 +49,17 @@ def render(out_path, size, biome_rgb=None, water_mask=None, prefabs_xml=None,
     Everything is optional: the wizard calls this mid-settings with only biomes
     and water, and again after a bake with the full set.
     """
+    # Drawn north-up, as the game's own map shows it. The arrays are [z, x]
+    # with row 0 at the south edge, so they are flipped and z is drawn
+    # downward from the top; the picture used to be upside down.
     if biome_rgb is not None:
-        base = _wash(np.asarray(biome_rgb, dtype=np.float32))
+        base = _wash(np.asarray(biome_rgb, dtype=np.float32)[::-1])
         img = Image.fromarray(base).resize((px, px), Image.Resampling.BOX)
     else:
         img = Image.new("RGB", (px, px), (32, 34, 38))
 
     if water_mask is not None and np.any(water_mask):
-        wm = Image.fromarray((np.asarray(water_mask) * 255).astype(np.uint8))
+        wm = Image.fromarray((np.asarray(water_mask)[::-1] * 255).astype(np.uint8))
         wm = wm.resize((px, px), Image.Resampling.BOX)
         water_layer = Image.new("RGB", (px, px), WATER)
         img = Image.composite(water_layer, img, wm.point(lambda v: 255 if v > 110 else 0))
@@ -83,7 +86,7 @@ def render(out_path, size, biome_rgb=None, water_mask=None, prefabs_xml=None,
     if roads:
         trunks = getattr(roads, "trunk_count", 0)
         for i, line in enumerate(roads):
-            pts = [((x + half) * scale, (z + half) * scale) for x, z in line]
+            pts = [((x + half) * scale, (half - z) * scale) for x, z in line]
             if len(pts) > 1:
                 # Highways are drawn heavier than the streets that hang off them.
                 draw.line(pts, fill=ROAD + (200 if i < trunks else 150,),
@@ -110,7 +113,7 @@ def render(out_path, size, biome_rgb=None, water_mask=None, prefabs_xml=None,
             is_trader = "trader" in name.lower() or (
                 entry and "trader" in entry.get("tags", []))
             cx = (x + half) * scale
-            cz = (z + half) * scale
+            cz = (half - z) * scale
             if is_trader:
                 r = 5
                 draw.ellipse([cx - r, cz - r, cx + r, cz + r],

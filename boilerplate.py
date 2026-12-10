@@ -35,10 +35,60 @@ def generate_map_info(world_dir, world_name, size):
     return xml_path
 
 
-def generate_spawnpoints(world_dir, size, count=15, height_array=None,
-                         water_mask=None, biome_array=None, seed=None):
+# Where players start. Every one of the 209 spawnpoints in Pregen06k01,
+# 06k02, 08k01, 08k02 and Navezgane stands in forest, the tier-1 biome, though
+# forest is only 13-17% of those maps. Ours were drawn from anywhere, and a
+# Flat world dropped a new player straight into the high-tier zones. If a
+# map has no forest, the next-safest biome stands in, in the game's own
+# difficulty order.
+SPAWN_BIOME_ORDER = ("forest", "burnt_forest", "desert", "snow", "wasteland")
+# Vanilla carries about one spawnpoint per million blocks (Pregen08k01: 68).
+SPAWN_PER_MBLOCK = 1.0
+SPAWN_MIN, SPAWN_MAX = 15, 160
+# Spawnpoints keep this far apart, so a party respawning is not stacked in
+# one clearing, and this far in from the map edge.
+SPAWN_SPACING = 160
+SPAWN_EDGE = 256
+# The ground under a spawnpoint may vary by at most this (blocks) across
+# SPAWN_FLAT_RADIUS, so nobody starts on a cliff face.
+SPAWN_MAX_RELIEF = 4
+SPAWN_FLAT_RADIUS = 4
+
+
+def spawn_zone(biome_array):
     """
-    Writes spawnpoints.xml with real terrain heights.
+    Where players may start: a bool [z, x] map at the biome map's resolution
+    of the first biome in SPAWN_BIOME_ORDER that covers over 1% of the map,
+    and that biome's name; (None, None) if none does.
+    """
+    from map_generator import BIOME_COLORS
+    if biome_array is None:
+        return None, None
+    b = np.asarray(biome_array)
+    for name in SPAWN_BIOME_ORDER:
+        hit = (b == np.array(BIOME_COLORS[name], dtype=b.dtype)).all(axis=2)
+        # A sliver too small to hold a spread of spawnpoints does not count.
+        if hit.mean() > 0.01:
+            return hit, name
+    return None, None
+
+
+def spawn_count(size):
+    return int(min(SPAWN_MAX, max(SPAWN_MIN, round(SPAWN_PER_MBLOCK * size * size / 1e6))))
+
+
+def generate_spawnpoints(world_dir, size, count=None, height_array=None,
+                         water_mask=None, biome_array=None, seed=None, avoid=None,
+                         near=None, reach=None):
+    """
+    Writes spawnpoints.xml with real terrain heights, every spawnpoint in
+    forest (see SPAWN_BIOME_ORDER), on dry, level ground.
+
+    biome_array is the biome map as [z, x] RGB (south row first -- the file on
+    disk is north-up, so core flips it on reading), at any resolution;
+    water_mask and avoid (towns: bool [z, x], any resolution) mark ground no
+    spawnpoint may use. near, a list of trader centres (x, z), keeps every
+    spawnpoint within `reach` blocks of one where the ground allows.
 
     The previous version wrote y=0 with a comment claiming the engine snaps
     spawnpoints to ground level. The shipped worlds disagree: every spawnpoint
@@ -47,47 +97,86 @@ def generate_spawnpoints(world_dir, size, count=15, height_array=None,
     """
     xml_path = os.path.join(world_dir, "spawnpoints.xml")
     half = size // 2
-    margin = size // 4
+    count = spawn_count(size) if count is None else count
+    margin = min(SPAWN_EDGE, size // 8)
 
     def surface_y(x, z):
         if height_array is None:
             return 64.0
         return float(height_array[z + half, x + half]) / DTM_UNITS_PER_BLOCK
 
-    def is_water(x, z):
-        """
-        Water comes from the terrain mask, not from the biome map.
-
-        This used to look for a blue pixel in biomes.png. Once water was
-        correctly removed from the biome map -- no shipped world contains a blue
-        pixel -- that test could never match, so spawnpoints silently stopped
-        avoiding water. Any array indexed [z, x] works whatever its resolution;
-        biomes.png in particular is written at 1/8 of map scale.
-        """
-        if water_mask is None:
-            return False
-        n = np.shape(water_mask)[0]
-        if n == 0:
-            return False
+    def sample(grid, x, z):
+        """Any [z, x] grid, whatever its resolution."""
+        n = np.shape(grid)[0]
         iz = min(n - 1, max(0, int((z + half) * n / size)))
         ix = min(n - 1, max(0, int((x + half) * n / size)))
-        return bool(water_mask[iz, ix])
+        return grid[iz, ix]
+
+    def is_water(x, z):
+        # Water comes from the terrain mask, not the biome map: no shipped
+        # biomes.png contains a blue pixel.
+        return water_mask is not None and np.shape(water_mask)[0] > 0 and bool(
+            sample(water_mask, x, z))
+
+    def level(x, z):
+        if height_array is None:
+            return True
+        r = SPAWN_FLAT_RADIUS
+        patch = height_array[max(0, z + half - r):z + half + r + 1,
+                             max(0, x + half - r):x + half + r + 1]
+        return float(patch.max() - patch.min()) <= SPAWN_MAX_RELIEF * DTM_UNITS_PER_BLOCK
+
+    biome_key, name = spawn_zone(biome_array)
+    if biome_array is not None:
+        if biome_key is None:
+            print("[Hydrogen2026] WARNING: no biome covers 1% of the map; "
+                  "spawnpoints ignore biome.")
+        elif name != "forest":
+            print(f"[Hydrogen2026] No forest on this map; players start in {name}.")
+    near = list(near or [])
+
+    def in_reach(x, z):
+        return not near or reach is None or any(
+            (x - tx) ** 2 + (z - tz) ** 2 <= reach * reach for tx, tz in near)
 
     rng = np.random.default_rng(seed)
     picked = []
     attempts = 0
-    while len(picked) < count and attempts < count * 200:
+    spacing = SPAWN_SPACING
+    # Near a trader first; whatever count is still short after that comes
+    # from the whole start zone.
+    need_reach = bool(near) and reach is not None
+    while len(picked) < count and attempts < count * 400:
         attempts += 1
+        # Relax the spacing as the good ground fills up, rather than give up.
+        if attempts % (count * 100) == 0:
+            spacing //= 2
+        if attempts == count * 300:
+            need_reach = False
         x = int(rng.integers(-half + margin, half - margin))
         z = int(rng.integers(-half + margin, half - margin))
-        if is_water(x, z):
+        if biome_key is not None and not sample(biome_key, x, z):
+            continue
+        if need_reach and not in_reach(x, z):
+            continue
+        if is_water(x, z) or (avoid is not None and sample(avoid, x, z)):
+            continue
+        if not level(x, z):
+            continue
+        if any(abs(x - px) < spacing and abs(z - pz) < spacing for px, pz in picked):
             continue
         picked.append((x, z))
 
     if not picked:
         # Never emit an empty spawnpoints.xml -- an unspawnable world is worse
-        # than one with a few wet spawns.
-        picked = [(0, 0)]
+        # than one with a spawn outside the forest.
+        while len(picked) < 1 and attempts < count * 800:
+            attempts += 1
+            x = int(rng.integers(-half + margin, half - margin))
+            z = int(rng.integers(-half + margin, half - margin))
+            if not is_water(x, z):
+                picked.append((x, z))
+        picked = picked or [(0, 0)]
 
     with open(xml_path, "w") as f:
         f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
@@ -100,7 +189,7 @@ def generate_spawnpoints(world_dir, size, count=15, height_array=None,
 
     if len(picked) < count:
         print(f"[Hydrogen2026] WARNING: only placed {len(picked)}/{count} spawnpoints "
-              f"on dry land after {attempts} attempts.")
+              f"after {attempts} attempts.")
     return xml_path
 
 
@@ -223,7 +312,7 @@ def generate_main_ttw(world_dir, rng=None):
 
 def bake_boilerplate(world_dir, world_name, size, height_array=None,
                      water_mask=None, biome_array=None, water_seeds=None,
-                     seed=None):
+                     seed=None, avoid=None, near=None, reach=None):
     """
     Writes every world file that is not terrain or prefabs. seed fixes the
     spawnpoints; main.ttw's GUID stays random, since it is the world's
@@ -234,7 +323,7 @@ def bake_boilerplate(world_dir, world_name, size, height_array=None,
     generate_map_info(world_dir, world_name, size)
     generate_spawnpoints(world_dir, size, height_array=height_array,
                          water_mask=water_mask, biome_array=biome_array,
-                         seed=seed)
+                         seed=seed, avoid=avoid, near=near, reach=reach)
     generate_radiation(world_dir, size)
     generate_water_info(world_dir, water_seeds)
     generate_main_ttw(world_dir)

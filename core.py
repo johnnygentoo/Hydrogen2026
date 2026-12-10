@@ -43,6 +43,20 @@ PRESET_LABELS = ["Standard Generation", "Morioh (Suburban Paradise)",
 CITY_LABELS = ["None", "Few", "Default", "Many", "Mega Cities"]
 TOWN_LABELS = ["None", "Few", "Default", "Many"]
 BIOME_LABELS = ["None", "Sparse", "Normal", "Heavy", "All"]
+# Index i of each label list is the value stored in BakeSettings.
+LANDFORM_LABELS = ["Rolling hills", "Mountain ranges", "Mesas", "Canyons",
+                   "Craters", "Mixed (all of them, region by region)"]
+TOWN_SHAPE_LABELS = ["Mixed", "Round", "Long (along the highway)", "Star", "Sprawling"]
+TOWN_SHAPES = ["mixed", "round", "long", "star", "sprawl"]
+STREET_LABELS = ["Mixed", "Organic", "Strict grid", "Old town (tight centre)"]
+STREET_PATTERNS = ["mixed", "organic", "grid", "oldtown"]
+TRADER_COUNT_LABELS = ["None", "Fewer (cities and towns only)", "Vanilla", "More"]
+TRADER_PLACE_LABELS = ["At the town gateway (vanilla)", "In the town centre", "Mixed"]
+TRADER_PLACES = ["gateway", "centre", "mixed"]
+TRADER_SPACING_LABELS = ["No minimum", "500 blocks", "1000 blocks", "1500 blocks"]
+TRADER_SPACINGS = [0, 500, 1000, 1500]
+ROADSIDE_LABELS = ["None", "A few", "Many"]
+ROADSIDE_PER_MBLOCK = [0.0, 0.08, 0.2]
 BIOME_KEYS = ["forest", "burnt_forest", "desert", "snow", "wasteland"]
 BIOME_DISPLAY = {"forest": "Forest", "burnt_forest": "Burnt Forest",
                  "desert": "Desert", "snow": "Snow", "wasteland": "Wasteland"}
@@ -62,6 +76,17 @@ class BakeSettings:
     cities: int = 2
     towns: int = 2
     biomes: dict = field(default_factory=lambda: {k: 2 for k in BIOME_KEYS})
+    # Indices into the *_LABELS lists above.
+    landform: int = 0
+    town_shape: int = 0
+    streets: int = 0
+    traders: int = 2
+    trader_place: int = 0
+    trader_spacing: int = 0
+    roadside_traders: int = 0
+    # Trader prefab names allowed; None for all.
+    trader_names: list = None
+    trader_near_spawn: bool = True
     mod_paths: list = field(default_factory=list)
     # None means "fill whatever the road network can hold". A constant 1500 was
     # far below what a real map carries: the shipped Pregen08k01 has 5302
@@ -171,6 +196,54 @@ def resolve_target(settings):
     return settings.target_pois or MAX_POIS
 
 
+def _pick(labels, i, default=0):
+    return labels[i] if 0 <= i < len(labels) else labels[default]
+
+
+def landform(settings):
+    return _pick(map_generator.LANDFORMS, settings.landform)
+
+
+def town_plan(settings):
+    """The TownPlan a bake uses: the preset's, with the shape, street and
+    trader choices applied."""
+    plan = towns.plan_for_preset(settings.preset, settings.size,
+                                 settings.cities, settings.towns)
+    plan.shape = _pick(TOWN_SHAPES, settings.town_shape)
+    plan.streets = _pick(STREET_PATTERNS, settings.streets)
+    plan.traders = towns.TraderPlan(
+        count=_pick(towns.TRADER_COUNTS, settings.traders, 2),
+        placement=_pick(TRADER_PLACES, settings.trader_place),
+        spacing=_pick(TRADER_SPACINGS, settings.trader_spacing),
+        roadside=_pick(ROADSIDE_PER_MBLOCK, settings.roadside_traders),
+        names=tuple(settings.trader_names) if settings.trader_names is not None else None,
+        near_spawn=bool(settings.trader_near_spawn))
+    return plan
+
+
+def find_traders(mod_paths):
+    """Trader prefab names under the given folders, for the trader picker:
+    every prefab whose name says trader and that the POI scan would accept as
+    a building (trader_hugh_signs, a set of signs, is not)."""
+    names = set()
+    for d in mod_paths or []:
+        for root, _, files in os.walk(os.path.expanduser(d)):
+            for f in files:
+                if f.lower().endswith(".xml") and "trader" in f.lower():
+                    if isinstance(poi_parser.parse_poi_xml(os.path.join(root, f)), dict):
+                        names.add(f[:-4])
+    return sorted(names, key=str.lower)
+
+
+def _coarse(mask, cells=256):
+    """A bool map reduced to at most cells x cells: a coarse cell is set if
+    most of what it covers is."""
+    n = mask.shape[0]
+    k = max(1, n // cells)
+    m = n // k
+    return mask[:m * k, :m * k].reshape(m, k, m, k).mean(axis=(1, 3)) > 0.5
+
+
 def estimate_poi_capacity(settings):
     """
     Roughly how many buildings the chosen settlements will hold, plus the
@@ -179,11 +252,10 @@ def estimate_poi_capacity(settings):
     only ever removes blocks, so this is an upper estimate.
     """
     rng = random.Random(settings.seed)
+    plan = town_plan(settings)
     roads = poi_packer.build_road_network(
         settings.size, settings.preset, rng,
-        city_density=settings.cities, town_density=settings.towns)
-    plan = towns.plan_for_preset(settings.preset, settings.size,
-                                 settings.cities, settings.towns)
+        city_density=settings.cities, town_density=settings.towns, plan=plan)
     town = towns.estimate_buildings(roads.settlements)
     wild = int(plan.wilderness * settings.size ** 2 / 1e6)
     return min(MAX_POIS, town) + wild
@@ -200,7 +272,7 @@ def preview_biomes(settings, size=512):
         _, _, h = map_generator.generate_heightmap(
             scratch, size=size, water_mode=settings.water,
             elev_mode=settings.elevation, detail_size=settings.size,
-            seed=_stage_seed(settings.seed, SEED_TERRAIN))
+            seed=_stage_seed(settings.seed, SEED_TERRAIN), landform=landform(settings))
         bp = map_generator.generate_biomes(
             scratch, size=size, weights=dict(settings.biomes),
             height_array=h, water_mode=settings.water,
@@ -211,6 +283,19 @@ def preview_biomes(settings, size=512):
     finally:
         import shutil
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _town_mask(size, settlements, cell=16):
+    """Coarse bool [z, x] map (cell blocks per sample) of settlement ground,
+    padded by a street, so spawnpoints start players out in the country."""
+    n = size // cell
+    half = size // 2
+    mask = np.zeros((n, n), dtype=bool)
+    for st in settlements:
+        for b in st.blocks:
+            mask[max(0, (b.z0 + half) // cell - 1):(b.z1 + half) // cell + 2,
+                 max(0, (b.x0 + half) // cell - 1):(b.x1 + half) // cell + 2] = True
+    return mask
 
 
 def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
@@ -247,10 +332,12 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
     settings = replace(settings, seed=seed)
 
     diagnostics.reset_stages()
-    log.info("bake start: %s %dx%d preset=%d water=%d elev=%d cities=%d towns=%d "
-             "seed=%d",
+    log.info("bake start: %s %dx%d preset=%d water=%d elev=%d landform=%d cities=%d "
+             "towns=%d shape=%d streets=%d traders=%d/%d/%d/%d seed=%d",
              settings.world_name, settings.size, settings.size, settings.preset,
-             settings.water, settings.elevation, settings.cities, settings.towns,
+             settings.water, settings.elevation, settings.landform, settings.cities,
+             settings.towns, settings.town_shape, settings.streets, settings.traders,
+             settings.trader_place, settings.trader_spacing, settings.roadside_traders,
              seed)
 
     os.makedirs(target, exist_ok=True)
@@ -279,7 +366,7 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
         _, dtm_png, height = map_generator.generate_heightmap(
             target, size=settings.size, water_mode=settings.water,
             elev_mode=settings.elevation, preview_dir=paths.cache_dir(),
-            seed=_stage_seed(seed, SEED_TERRAIN))
+            seed=_stage_seed(seed, SEED_TERRAIN), landform=landform(settings))
 
     step(2)
     with diagnostics.stage("biomes", size=settings.size):
@@ -289,7 +376,9 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
             seed=_stage_seed(seed, SEED_BIOMES))
 
     with diagnostics.stage("water", size=settings.size):
-        biome_rgb = np.array(Image.open(biome_png).convert("RGB"))
+        # biomes.png is north-up; everything downstream is [z, x], south-up.
+        biome_rgb = map_generator.north_up(
+            np.array(Image.open(biome_png).convert("RGB"))).copy()
         # Water is terrain, not a biome colour. Basins and rivers are carved
         # here; their levels go into splat4 and the flood seeds into
         # water_info.xml later.
@@ -303,6 +392,9 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
     # rewritten so the file on disk is the terrain the prefab heights describe.
     step(3)
     roads = poi_packer.RoadNetwork()
+    trader_at = []
+    plan = town_plan(settings)
+    zone, _ = boilerplate.spawn_zone(biome_rgb)
     with diagnostics.stage("pack-cities", size=settings.size,
                            preset=settings.preset, pois=len(pois)):
         prefabs = poi_packer.pack_cities(
@@ -310,7 +402,9 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
             style_preset=settings.preset, target_pois=resolve_target(settings),
             water_mask=water, seed=seed,
             city_density=settings.cities, town_density=settings.towns,
-            road_sink=roads, height_array=height, water_levels=water_levels)
+            road_sink=roads, height_array=height, water_levels=water_levels,
+            plan=plan, start_zone=None if zone is None else _coarse(zone),
+            spawn_wanted=boilerplate.spawn_count(settings.size), trader_sink=trader_at)
         # A causeway may have been built over a flood seed.
         half = settings.size // 2
         water_seeds = [s for s in water_seeds if water[s[2] + half, s[0] + half]]
@@ -330,7 +424,10 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
         boilerplate.bake_boilerplate(
             target, settings.world_name, size=settings.size,
             height_array=height, water_mask=water, biome_array=biome_rgb,
-            water_seeds=water_seeds, seed=_stage_seed(seed, SEED_SPAWNS))
+            water_seeds=water_seeds, seed=_stage_seed(seed, SEED_SPAWNS),
+            avoid=_town_mask(settings.size, roads.settlements),
+            near=trader_at if plan.traders.near_spawn else None,
+            reach=poi_packer.SPAWN_TRADER_REACH)
 
     with diagnostics.stage("overview", size=settings.size):
         # A legible picture of the world, kept out of the world folder.

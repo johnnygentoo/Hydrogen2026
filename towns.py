@@ -59,7 +59,27 @@ TILES_PER_EXTRA_TRADER = 50
 # comes in: 16 of Pregen08k01's 20 and 18 of 08k02's are on gateway tiles.
 # A trader goes on the block nearest the gateway, or failing that one of the
 # next nearest.
-TRADER_BLOCK_TRIES = 6
+TRADER_BLOCK_TRIES = 12
+TRADER_COUNTS = ("none", "fewer", "vanilla", "more")
+TRADER_PLACES = ("gateway", "centre", "mixed")
+# "More": one extra trader per this many tiles instead, and villages too.
+TILES_PER_EXTRA_TRADER_MORE = 20
+
+# Town outlines. Vanilla townships are irregular blobs; ours were all one
+# wobbly ellipse. Mixed draws each settlement's shape from SHAPE_MIX.
+TOWN_SHAPES = ("round", "long", "star", "sprawl")
+SHAPE_MIX = {"round": 0.40, "long": 0.25, "star": 0.15, "sprawl": 0.20}
+# A long town is strung along the highway to its nearest neighbour.
+LONG_ASPECT = (2.5, 4.0)
+STAR_ARMS = (3, 5)
+STAR_DEPTH = 0.5
+SPRAWL_DEPTH = 0.38
+# Street grids: organic (jittered pitch, superblocks), grid (one pitch, no
+# superblocks) and oldtown (tight blocks at the centre widening outwards).
+STREET_PATTERNS = ("organic", "grid", "oldtown")
+STREET_MIX = {"organic": 0.5, "grid": 0.2, "oldtown": 0.3}
+OLDTOWN_PITCH = (0.6, 1.4)
+OLDTOWN_MIN_STEP = 64
 
 # Outskirts. Every vanilla township but oldwest has an outskirt district of
 # rural lots around its core (rwgmixer.xml: outskirt_district rural .65 for
@@ -135,6 +155,37 @@ class Tier:
 
 
 @dataclass
+class TraderPlan:
+    """
+    count:     none | fewer (cities and towns only, one each) | vanilla |
+               more (villages too, an extra one per 20 tiles of core)
+    placement: gateway (where a highway enters, as vanilla) | centre | mixed
+    spacing:   no two traders closer than this many blocks (0: no rule)
+    roadside:  lone traders along highways between towns, per million blocks
+    names:     the trader prefabs allowed (None: all of them)
+    near_spawn: make sure players start within reach of a trader
+    """
+    count: str = "vanilla"
+    placement: str = "gateway"
+    spacing: int = 0
+    roadside: float = 0.0
+    names: tuple = None
+    near_spawn: bool = True
+
+    def wants(self, settlement):
+        kind = settlement.kind
+        if self.count == "none":
+            return 0
+        if self.count == "fewer":
+            return 1 if kind.name in ("citybig", "city", "town") else 0
+        if self.count == "more":
+            if kind.name == "hamlet":
+                return 0
+            return 1 + int(settlement.tiles // TILES_PER_EXTRA_TRADER_MORE)
+        return (1 + int(settlement.tiles // TILES_PER_EXTRA_TRADER)) if kind.trader else 0
+
+
+@dataclass
 class TownPlan:
     """
     Everything about where people built. tiers maps a KINDS name to a Tier.
@@ -142,6 +193,8 @@ class TownPlan:
     tags, if set, restricts every district to POIs carrying one of them.
     wilderness is out-of-town POIs per million blocks.
     outskirts scales every kind's rural outskirt ring (0 for none).
+    shape is one of TOWN_SHAPES or "mixed"; streets one of STREET_PATTERNS or
+    "mixed". traders is a TraderPlan.
     """
     tiers: dict = field(default_factory=dict)
     wilderness: float = 22.0
@@ -149,6 +202,9 @@ class TownPlan:
     centre_first: bool = False
     tags: tuple = None
     outskirts: float = 1.0
+    shape: str = "mixed"
+    streets: str = "mixed"
+    traders: TraderPlan = field(default_factory=TraderPlan)
 
 
 def lot_rules(density):
@@ -191,10 +247,33 @@ TOWN_SCALE = {0: 0.0, 1: 0.5, 2: 1.0, 3: 2.0}
 
 
 def vanilla_counts(map_size):
+    """rwgmixer.xml's Default settlement counts for a world of this size."""
     for limit, *counts in _VANILLA_COUNTS:
         if map_size < limit:
             return dict(zip(TIER_ORDER, counts))
     return dict(zip(TIER_ORDER, _VANILLA_COUNTS[-1][1:]))
+
+
+# Settlement counts grow with the map's AREA from this size up. vanilla's
+# counts stop growing at its "large" class (10000+), so a 16384 map -- four
+# times the ground of an 8192 -- got 26 settlements against 8192's 20 and
+# came out at 16 POIs per million blocks against 36. 8192 is the anchor
+# because that is where Standard is calibrated against Pregen08k01.
+AREA_ANCHOR = 8192
+
+
+def settlement_counts(map_size):
+    """
+    Settlements per tier for a map: vanilla's counts at the anchor size scaled
+    by area, never fewer than vanilla's own counts for this size. Below the
+    anchor vanilla's small-world counts are already denser than area alone
+    would give (a 4096 map would drop from 15 settlements to 4), so they stand.
+    Counts are fractional; plan_for_preset rounds them after its own scaling.
+    """
+    own = vanilla_counts(map_size)
+    anchor = vanilla_counts(AREA_ANCHOR)
+    ratio = (map_size / float(AREA_ANCHOR)) ** 2
+    return {k: max(float(own[k]), anchor[k] * ratio) for k in TIER_ORDER}
 
 
 def plan_for_preset(preset, map_size, city_density=2, town_density=2):
@@ -202,7 +281,7 @@ def plan_for_preset(preset, map_size, city_density=2, town_density=2):
     the old dropdown indices and scale the settlement counts."""
     cities = CITY_SCALE.get(city_density, 1.0)
     towns = TOWN_SCALE.get(town_density, 1.0)
-    base = vanilla_counts(map_size)
+    base = settlement_counts(map_size)
 
     def n(kind, scale):
         return int(round(base[kind] * scale))
@@ -229,7 +308,8 @@ def plan_for_preset(preset, map_size, city_density=2, town_density=2):
                         wilderness=10.0,
                         tags=("industrial", "wasteland", "military", "ruin", "remnant",
                               "downtown", "commercial", "rural"))
-    # Standard: the game's own Default counts, built up to vanilla's density.
+    # Standard: the game's own Default counts (grown with area past 8192),
+    # built up to vanilla's density.
     # Pregen08k01 carries ~1990 town POIs (1300 in town cores, 690 on rural
     # outskirts) and ~430 wilderness ones on 8192; these land close to that.
     return TownPlan(tiers={"citybig": Tier(n("citybig", cities), 1.1, 0.52),
@@ -274,14 +354,55 @@ class Settlement:
     gateways: list = field(default_factory=list)
 
 
-class _Outline:
-    """Wobbly ellipse (or a plain rectangle for a regular plan)."""
+def _pick(rng, choice, mix):
+    """choice itself, or for "mixed" a draw from the mix's weights."""
+    if choice in mix:
+        return choice
+    names = list(mix)
+    r = rng.random() * sum(mix.values())
+    for name in names:
+        r -= mix[name]
+        if r <= 0:
+            return name
+    return names[-1]
 
-    def __init__(self, rng, a, b, regular):
+
+class _Outline:
+    """
+    A settlement's edge: a rectangle for a regular plan, otherwise an ellipse
+    whose radius is modulated around the compass by its shape -- a gentle
+    wobble (round, long), deep regular arms (star) or a few big lobes
+    (sprawl). Each modulation is scaled so the area stays that of the
+    ellipse, and `reach` is the furthest the edge goes, in ellipse radii.
+    """
+
+    def __init__(self, rng, a, b, regular, shape="round", theta=None):
         self.a, self.b = a, b
         self.regular = regular
-        self.theta = 0.0 if regular else rng.uniform(0, math.pi)
+        self.shape = shape
+        if regular:
+            self.theta = 0.0
+        elif theta is not None:
+            self.theta = theta
+        else:
+            self.theta = rng.uniform(0, math.pi)
         self.phase = [rng.uniform(0, 2 * math.pi) for _ in range(3)]
+        self.arms = rng.randint(*STAR_ARMS) if hasattr(rng, "randint") else int(
+            rng.integers(STAR_ARMS[0], STAR_ARMS[1] + 1))
+        samples = [self._raw(2 * math.pi * k / 360) for k in range(360)]
+        self.norm = 1.0 / math.sqrt(sum(r * r for r in samples) / len(samples))
+        self.reach = max(samples) * self.norm
+
+    def _raw(self, ang):
+        p = self.phase
+        if self.shape == "star":
+            return 1.0 + STAR_DEPTH * math.cos(self.arms * ang + p[0])
+        if self.shape == "sprawl":
+            return max(0.25, 1.0 + SPRAWL_DEPTH * (0.6 * math.sin(2 * ang + p[0])
+                                                   + 0.4 * math.sin(3 * ang + p[1]))
+                       + 0.1 * math.sin(5 * ang + p[2]))
+        return 1.0 + 0.18 * (0.5 * math.sin(3 * ang + p[0]) + 0.3 * math.sin(5 * ang + p[1])
+                             + 0.2 * math.sin(7 * ang + p[2]))
 
     def inside(self, dx, dz, scale=1.0):
         c, s = math.cos(self.theta), math.sin(self.theta)
@@ -289,18 +410,29 @@ class _Outline:
         if self.regular:
             return max(abs(u) / self.a, abs(v) / self.b) <= 1.0
         ang = math.atan2(v / self.b, u / self.a)
-        p = self.phase
-        wobble = 1.0 + 0.18 * (0.5 * math.sin(3 * ang + p[0]) + 0.3 * math.sin(5 * ang + p[1])
-                               + 0.2 * math.sin(7 * ang + p[2]))
-        return math.hypot(u / self.a, v / self.b) <= wobble
+        return math.hypot(u / self.a, v / self.b) <= self._raw(ang) * self.norm
 
 
-def _grid_lines(rng, centre, extent, pitch, regular):
-    """Street coordinates across [centre - extent, centre + extent]."""
+def _grid_lines(rng, centre, extent, pitch, pattern, core=None):
+    """Street coordinates across [centre - extent, centre + extent]. core is
+    the town core's radius, over which an old town's blocks widen."""
+    if pattern == "oldtown":
+        # Out from a street through the centre, each block wider than the
+        # one inside it.
+        lo_f, hi_f = OLDTOWN_PITCH
+        lines = [int(round(centre))]
+        for sign in (1, -1):
+            at = float(centre)
+            while abs(at - centre) < extent:
+                t = min(1.0, abs(at - centre) / max(1.0, core or extent * 0.7))
+                at += sign * max(OLDTOWN_MIN_STEP,
+                                 pitch * (lo_f + (hi_f - lo_f) * t) * rng.uniform(0.9, 1.1))
+                lines.append(int(round(at)))
+        return sorted(set(lines))
     lo = centre - extent
     lines = [int(round(lo))]
     while lines[-1] < centre + extent:
-        step = pitch if regular else pitch * rng.uniform(0.8, 1.25)
+        step = pitch if pattern == "grid" else pitch * rng.uniform(0.8, 1.25)
         lines.append(int(round(lines[-1] + step)))
     return lines
 
@@ -328,14 +460,27 @@ def outskirt_factor(kind, outskirts=1.0, regular=False):
 
 
 def lay_out_settlement(rng, kind, tier, centre, map_size, terrain=None, regular=False,
-                       outskirts=1.0):
+                       outskirts=1.0, shape="round", streets="organic", toward=None):
     """Streets and blocks for one settlement: a core sized from the kind's
-    tile range and, around it, the rural outskirt ring. Returns a Settlement
-    (possibly with no blocks, if the ground refused everything)."""
+    tile range and, around it, the rural outskirt ring. shape and streets
+    are a TOWN_SHAPES and a STREET_PATTERNS name; toward, the direction (in
+    radians) a long town is strung along. Returns a Settlement (possibly
+    with no blocks, if the ground refused everything)."""
+    if regular:
+        shape, streets = "round", "grid"
+    elif streets == "oldtown" and kind.name in ("village", "hamlet"):
+        # Too small to have an old centre: its few blocks would all be the
+        # tight ones, with no room for a trader or anything larger than a shed.
+        streets = "organic"
     half = map_size // 2
     tiles = rng.uniform(*kind.tiles) * max(0.05, tier.size)
     area = tiles * TILE * TILE
-    aspect = 1.0 if regular else rng.uniform(*kind.aspect)
+    if regular:
+        aspect = 1.0
+    elif shape == "long":
+        aspect = rng.uniform(*LONG_ASPECT)
+    else:
+        aspect = rng.uniform(*kind.aspect)
     b = math.sqrt(area / (math.pi * aspect)) if not regular else math.sqrt(area) / 2.0
     a = b * aspect
     f = outskirt_factor(kind, outskirts, regular)
@@ -344,11 +489,14 @@ def lay_out_settlement(rng, kind, tier, centre, map_size, terrain=None, regular=
     scale = min(1.0, room / (max(a, b) * f)) if room > 0 else 0.0
     a, b = a * scale, b * scale
     radius = math.sqrt(a * b)
-    outline = _Outline(rng, a, b, regular)
-    pitch = int(rng.uniform(*kind.pitch)) if not regular else int(np.mean(kind.pitch))
-    extent = max(a, b) * f * 1.25
-    xs = _grid_lines(rng, centre[0], extent, pitch, regular)
-    zs = _grid_lines(rng, centre[1], extent, pitch, regular)
+    theta = None
+    if shape == "long" and toward is not None:
+        theta = toward + rng.uniform(-0.2, 0.2)
+    outline = _Outline(rng, a, b, regular, shape, theta)
+    pitch = int(rng.uniform(*kind.pitch)) if streets != "grid" else int(np.mean(kind.pitch))
+    extent = max(a, b) * f * max(1.25, outline.reach * 1.1)
+    xs = _grid_lines(rng, centre[0], extent, pitch, streets, core=max(a, b))
+    zs = _grid_lines(rng, centre[1], extent, pitch, streets, core=max(a, b))
     nx, nz = len(xs) - 1, len(zs) - 1
     hw = kind.street_half_width
     inset = hw + KERB
@@ -399,10 +547,11 @@ def lay_out_settlement(rng, kind, tier, centre, map_size, terrain=None, regular=
     # then, so a town is not a perfect chessboard.
     merged = np.zeros((nz, nx), dtype=bool)   # merged[j, i]: cell i joined to i+1
     used = np.zeros_like(active)
-    if not regular and (kind.merge > 0 or rural.any()):
+    core_merge = 0.0 if streets == "grid" else kind.merge
+    if not regular and (core_merge > 0 or rural.any()):
         for j in range(nz):
             for i in range(nx - 1):
-                chance = OUTSKIRT_MERGE if rural[j, i] and rural[j, i + 1] else kind.merge
+                chance = OUTSKIRT_MERGE if rural[j, i] and rural[j, i + 1] else core_merge
                 if (active[j, i] and active[j, i + 1] and not used[j, i]
                         and not used[j, i + 1] and rng.random() < chance):
                     merged[j, i] = True
@@ -497,9 +646,18 @@ def choose_sites(rng, plan, map_size, terrain=None):
 def lay_out(rng, plan, map_size, terrain=None):
     """Every settlement of a plan, laid out."""
     out = []
-    for kind, tier, centre, _ in choose_sites(rng, plan, map_size, terrain):
+    sites = choose_sites(rng, plan, map_size, terrain)
+    for kind, tier, centre, _ in sites:
+        # A long town runs along the road to its nearest neighbour, which is
+        # where minimum spanning tree's highway will come from.
+        others = [c for _, _, c, _ in sites if c != centre]
+        toward = None
+        if others:
+            nx, nz = min(others, key=lambda c: math.hypot(c[0] - centre[0], c[1] - centre[1]))
+            toward = math.atan2(nz - centre[1], nx - centre[0])
         s = lay_out_settlement(rng, kind, tier, centre, map_size, terrain, plan.regular,
-                               plan.outskirts)
+                               plan.outskirts, shape=_pick(rng, plan.shape, SHAPE_MIX),
+                               streets=_pick(rng, plan.streets, STREET_MIX), toward=toward)
         if s.blocks:
             out.append(s)
     return out
@@ -617,7 +775,8 @@ def _district(pools, settlement, x, z, block=None):
     return pools[-1][1]
 
 
-def fill_settlement(rng, settlement, pools, place, rules=None, traders=None, budget=None):
+def fill_settlement(rng, settlement, pools, place, rules=None, traders=None, budget=None,
+                    trader_plan=None):
     """
     Builds on every block of a settlement. place(poi, x, z, rot) tries one
     footprint (min corner, world coords) and returns True if it went down.
@@ -637,20 +796,39 @@ def fill_settlement(rng, settlement, pools, place, rules=None, traders=None, bud
     # Traders: at the gateways, where highways come into town, as vanilla
     # stands them; any more spread as far from those and each other as the
     # town allows. A town no highway reaches has its trader near the centre.
-    if traders is not None and len(traders) and settlement.kind.trader and blocks:
-        want = 1 + int(settlement.tiles // TILES_PER_EXTRA_TRADER)
+    trader_plan = trader_plan or TraderPlan()
+    want = trader_plan.wants(settlement)
+    if traders is not None and len(traders) and want and blocks:
         mids = np.array([((b.x0 + b.x1) / 2, (b.z0 + b.z1) / 2) for b in blocks])
-        targets = [tuple(g) for g in settlement.gateways[:want]] or [tuple(mids[0])]
+        gates = [tuple(g) for g in settlement.gateways]
+        middle = tuple(mids[0])          # blocks are sorted centre-out
+        if trader_plan.placement == "centre":
+            targets = [middle]
+        elif trader_plan.placement == "mixed":
+            if want == 1:
+                targets = [middle] if (not gates or rng.random() < 0.5) else gates[:1]
+            else:
+                targets = gates[:1] + [middle]
+        else:
+            targets = gates[:want] or [middle]
         far = np.min([np.hypot(*(mids - np.asarray(t)).T) for t in targets], axis=0)
         while len(targets) < min(want, len(blocks)):
             k = int(np.argmax(far))
             targets.append(tuple(mids[k]))
             far = np.minimum(far, np.hypot(*(mids - mids[k]).T))
+        # Only blocks a trader fits in are candidates: an old town's centre
+        # blocks are smaller than any trader.
+        roomy = np.array([(b.x1 - b.x0) >= traders.sx.min() and (b.z1 - b.z0) >= traders.sz.min()
+                          for b in blocks])
         for t in targets:
             # The nearest block may be too steep or too wet for a trader; the
             # next few stand in rather than the trader going missing.
             done = False
-            for n in np.argsort(np.hypot(*(mids - np.asarray(t)).T))[:TRADER_BLOCK_TRIES]:
+            dist = np.hypot(*(mids - np.asarray(t)).T)
+            dist[~roomy] = np.inf
+            for n in np.argsort(dist)[:TRADER_BLOCK_TRIES]:
+                if not np.isfinite(dist[n]):
+                    break
                 b = blocks[int(n)]
                 poi = traders.pick(rng, b.x1 - b.x0, b.z1 - b.z0)
                 if poi is None:

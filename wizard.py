@@ -42,8 +42,8 @@ class PreviewWorker(QThread):
 
     def run(self):
         try:
-            _, biome = core.preview_biomes(self.settings, size=PREVIEW_PX)
-            self.ready.emit(biome)
+            h, biome = core.preview_biomes(self.settings, size=PREVIEW_PX)
+            self.ready.emit(_relief(h, biome))
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -104,6 +104,21 @@ class BakeWorker(QThread):
 # ---------------------------------------------------------------------------
 # Shared widgets
 # ---------------------------------------------------------------------------
+
+def _relief(height, biome):
+    """Biome colours shaded by the terrain, lit from the north-west, so the
+    landform choice shows in the preview and not only the biome layout.
+    biome is north-up (as biomes.png); height is [z, x] south-up."""
+    import numpy as np
+    h = np.asarray(height, dtype=np.float32)[::-1] / 256.0
+    if h.shape[:2] != biome.shape[:2]:
+        from PIL import Image
+        h = np.array(Image.fromarray(h, mode="F").resize(
+            (biome.shape[1], biome.shape[0]), Image.Resampling.BILINEAR))
+    gz, gx = np.gradient(h)
+    shade = np.clip(0.82 + 0.22 * (gz - gx), 0.45, 1.25)[..., None]
+    return np.clip(biome.astype(np.float32) * shade, 0, 255).astype(np.uint8).copy()
+
 
 def _reveal(path):
     """Opens a folder in the system file manager."""
@@ -314,6 +329,14 @@ class TerrainPage(QWizardPage):
         self.water = QComboBox()
         self.water.addItems(core.WATER_LABELS)
         self.water.setCurrentIndex(3)
+        self.landform = QComboBox()
+        self.landform.addItems(core.LANDFORM_LABELS)
+        left.addRow("Landform", self.landform)
+        left.addRow("", hint(
+            "<b>Mesas</b> are flat-topped tiers with cliffs between, "
+            "<b>Canyons</b> a high plateau cut by winding gorges, "
+            "<b>Craters</b> rolling ground pitted with bowls. "
+            "<b>Mixed</b> gives each region of the map its own."))
         left.addRow("Elevation", self.elev)
         left.addRow("Water bodies", self.water)
         left.addRow("", hint(
@@ -327,11 +350,13 @@ class TerrainPage(QWizardPage):
 
         self.elev.currentIndexChanged.connect(self._changed)
         self.water.currentIndexChanged.connect(self._changed)
+        self.landform.currentIndexChanged.connect(self._changed)
 
     def _changed(self):
         st = self.wizard().settings
         st.elevation = self.elev.currentIndex()
         st.water = self.water.currentIndex()
+        st.landform = self.landform.currentIndex()
         self.preview.request(st)
 
     def initializePage(self):
@@ -341,6 +366,7 @@ class TerrainPage(QWizardPage):
         st = self.wizard().settings
         st.elevation = self.elev.currentIndex()
         st.water = self.water.currentIndex()
+        st.landform = self.landform.currentIndex()
         return True
 
 
@@ -408,9 +434,20 @@ class CityPage(QWizardPage):
         self.towns = QComboBox()
         self.towns.addItems(core.TOWN_LABELS)
         self.towns.setCurrentIndex(2)
+        self.shape = QComboBox()
+        self.shape.addItems(core.TOWN_SHAPE_LABELS)
+        self.streets = QComboBox()
+        self.streets.addItems(core.STREET_LABELS)
         form.addRow("Architectural style", self.preset)
         form.addRow("Cities", self.cities)
         form.addRow("Towns", self.towns)
+        form.addRow("Town shapes", self.shape)
+        form.addRow("Street layout", self.streets)
+        form.addRow("", hint(
+            "Mixed picks for each town separately. Long towns stretch along "
+            "the highway to their neighbour; old towns have tight blocks at "
+            "the centre that open out towards the edge. Chicago always keeps "
+            "its strict grid."))
 
         self.capacity = QLabel()
         self.capacity.setWordWrap(True)
@@ -422,14 +459,20 @@ class CityPage(QWizardPage):
             "Buildings are placed along roads, so the amount of road decides how "
             "many will fit. Raise Cities and Towns for a denser map."))
 
-        for c in (self.preset, self.cities, self.towns):
+        for c in (self.preset, self.cities, self.towns, self.shape, self.streets):
             c.currentIndexChanged.connect(self._changed)
 
-    def _changed(self):
+    def _store(self):
         st = self.wizard().settings
         st.preset = self.preset.currentIndex()
         st.cities = self.cities.currentIndex()
         st.towns = self.towns.currentIndex()
+        st.town_shape = self.shape.currentIndex()
+        st.streets = self.streets.currentIndex()
+        return st
+
+    def _changed(self):
+        st = self._store()
         try:
             cap = core.estimate_poi_capacity(st)
         except Exception:
@@ -442,10 +485,7 @@ class CityPage(QWizardPage):
         self._changed()
 
     def validatePage(self):
-        st = self.wizard().settings
-        st.preset = self.preset.currentIndex()
-        st.cities = self.cities.currentIndex()
-        st.towns = self.towns.currentIndex()
+        self._store()
         return True
 
 
@@ -504,6 +544,96 @@ class ModPage(QWizardPage):
 
     def validatePage(self):
         self.wizard().settings.mod_paths = self._selected()
+        return True
+
+
+class TraderPage(QWizardPage):
+    def __init__(self):
+        super().__init__()
+        self.setTitle("Traders")
+        self.setSubTitle("How many traders, where they stand, and who they are.")
+
+        lay = QHBoxLayout(self)
+        form = QFormLayout()
+        self.count = QComboBox()
+        self.count.addItems(core.TRADER_COUNT_LABELS)
+        self.count.setCurrentIndex(2)
+        self.place = QComboBox()
+        self.place.addItems(core.TRADER_PLACE_LABELS)
+        self.spacing = QComboBox()
+        self.spacing.addItems(core.TRADER_SPACING_LABELS)
+        self.roadside = QComboBox()
+        self.roadside.addItems(core.ROADSIDE_LABELS)
+        self.near_spawn = QCheckBox("Always a trader within reach of where players start")
+        self.near_spawn.setChecked(True)
+        form.addRow("Traders in towns", self.count)
+        form.addRow("Where they stand", self.place)
+        form.addRow("Keep them apart by", self.spacing)
+        form.addRow("Roadside traders", self.roadside)
+        form.addRow("", self.near_spawn)
+        form.addRow("", hint(
+            "Vanilla gives every town and village a trader, at the gateway "
+            "where the highway comes in, and a big city one more per 50 tiles. "
+            "Roadside traders stand alone on the highways between towns. "
+            "Players always start in the forest; the last box adds a trader "
+            "there if no town is within about 900 blocks."))
+        lay.addLayout(form, 1)
+
+        right = QVBoxLayout()
+        right.addWidget(QLabel("Which traders"))
+        self.names = QListWidget()
+        self.names.itemChanged.connect(lambda *_: self.completeChanged.emit())
+        right.addWidget(self.names, 1)
+        self.warning = QLabel()
+        self.warning.setWordWrap(True)
+        self.warning.setStyleSheet("color: #c0392b;")
+        right.addWidget(self.warning)
+        lay.addLayout(right, 1)
+
+        self.count.currentIndexChanged.connect(self._toggle)
+
+    def initializePage(self):
+        found = core.find_traders(self.wizard().settings.mod_paths)
+        have = {self.names.item(i).text(): self.names.item(i).checkState()
+                for i in range(self.names.count())}
+        self.names.clear()
+        for name in found:
+            item = QListWidgetItem(name)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(have.get(name, Qt.CheckState.Checked))
+            self.names.addItem(item)
+        if not found:
+            self.warning.setText("No trader buildings were found in the chosen "
+                                 "building sets; the world will have none.")
+        self._toggle()
+
+    def _toggle(self):
+        on = self.count.currentIndex() > 0
+        for w in (self.place, self.spacing, self.roadside, self.names):
+            w.setEnabled(on)
+        self.completeChanged.emit()
+
+    def _checked(self):
+        return [self.names.item(i).text() for i in range(self.names.count())
+                if self.names.item(i).checkState() == Qt.CheckState.Checked]
+
+    def isComplete(self):
+        ok = self.count.currentIndex() == 0 or not self.names.count() or bool(self._checked())
+        if self.names.count():
+            self.warning.setText("" if ok else "Tick at least one trader, or set "
+                                 "Traders in towns to None.")
+        return ok
+
+    def validatePage(self):
+        st = self.wizard().settings
+        st.traders = self.count.currentIndex()
+        st.trader_place = self.place.currentIndex()
+        st.trader_spacing = self.spacing.currentIndex()
+        st.roadside_traders = self.roadside.currentIndex()
+        st.trader_near_spawn = self.near_spawn.isChecked()
+        names = self._checked()
+        # All ticked means all, including any a later scan turns up.
+        st.trader_names = None if len(names) == self.names.count() else names
         return True
 
 
@@ -672,7 +802,8 @@ class HydrogenWizard(QWizard):
 
         self._generate_page = GeneratePage()
         for page in (WelcomePage(), WorldPage(), TerrainPage(), BiomePage(),
-                     CityPage(), ModPage(), self._generate_page, FinishPage()):
+                     CityPage(), ModPage(), TraderPage(), self._generate_page,
+                     FinishPage()):
             self.addPage(page)
 
     def reject(self):
