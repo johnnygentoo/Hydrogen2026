@@ -61,17 +61,23 @@ Worlds are written to:
 
 ## Settings
 
-- **World size** — 4096 to 16384. A 16384 map takes about 80 seconds and 6 GB
+- **World size** — 4096 to 16384. A 16384 map takes about 90 seconds and 6.5 GB
   of RAM.
 - **Elevation** — Flat through Extreme; 8 to 224 blocks of relief, calibrated so Default sits at vanilla's ~50-block lowlands with mountains as the exception rather than the rule.
-- **Water bodies** — Ponds, Lakes or Rivers & Lakes (about 3%, 7% or 12% of
-  the map). Basins are carved into real lakes with a level surface and the
-  flood seeds are written to `water_info.xml`, so they fill in game. Roads
-  route around them and no building is placed in one.
+- **Water bodies** — Ponds, Lakes or Rivers & Lakes (about 3%, 7% or 7% plus
+  rivers). Basins are carved into real lakes with a level surface and a rim
+  above it, as deep as vanilla's (median ~20 blocks, shallow at the shore).
+  Rivers follow the valleys across the map, join one another as tributaries
+  and share one level with the lakes they run through. Each body's surface
+  level is written to `splat4.png`'s blue channel, which is how every RWG
+  world the game ships stores its water, and flood seeds go to
+  `water_info.xml` as well. Highways cross water on causeways; no building is
+  placed in it.
 - **Biomes** — relative weights for the five game biomes: forest, burnt forest,
   desert, snow, wasteland.
 - **Architectural style** — five town plans: Standard (the game's own
-  settlement counts at vanilla density, ~36 POIs per million blocks), Morioh
+  settlement counts at vanilla density, ~36-38 POIs per million blocks on
+  8192), Morioh
   (suburbs, no skyline), Mega-City One (one city edge to edge, ~150 per
   million blocks, over 4x vanilla), Chicago (one strict grid) and Wasteland
   (a few sparse ruins).
@@ -89,8 +95,15 @@ an irregular outline, drops blocks that are wet or steep, and eases its ground
 into a gentle surface the way vanilla levels its town tiles. Blocks are filled
 by choosing buildings that *fit* — rows facing every street, then the interior
 — zoned downtown → commercial/industrial → residential from the centre out.
-Traders scale with town area. Highways join the settlements, routed around
-water, up gentle slopes and around towns they do not serve.
+Around the core lies a ring of **rural outskirts**, as vanilla's
+`outskirt_district` lays out: bigger blocks with farms, ranches and barns on
+whole-block lots, about half the ground built on (in Pregen08k01, 221 of the
+468 town tiles are rural). Mega-City and Chicago have none. Every town,
+city and village gets a **trader**, with one more per 50 tiles of core, and
+the first stands at the **gateway**, where a highway comes into town. That's
+where vanilla puts 16–18 of its 20. Highways join the settlements, routed up
+gentle slopes and around towns they do not serve, and across a river's
+narrows rather than around it.
 
 ## Notes on correctness
 
@@ -101,7 +114,8 @@ the radiation border is one pixel, and spawn heights follow
 `dtm[z,x] / 256 + 1`.
 
 Buildings are placed along road kerbs with an occupancy grid, so no two POIs
-overlap, and rotated footprints reserve the correct lot. POIs are kept off
-terrain low enough to flood.
+overlap, and rotated footprints reserve the correct lot. POIs are kept out of
+the water, and no prefab is sunk so deep (basements reach 44 blocks down) that
+its bottom would sit in bedrock.
 
 `make test` covers all of this.

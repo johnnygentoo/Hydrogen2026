@@ -49,10 +49,42 @@ BLOCK_MAX_WATER = 0.35
 # if they hold at least this many blocks, or this share of the largest piece.
 MIN_PIECE_BLOCKS = 3
 MIN_PIECE_SHARE = 0.05
-# One trader per this many tiles of settlement, at least one where the kind
-# has traders at all. Vanilla's 8192 map carries 9 across ~250 tiles of town;
-# a Mega-City of the same map is ~1500 tiles and used to get exactly one.
-TILES_PER_TRADER = 160
+# Every settlement whose kind has traders gets one, plus one more per this
+# many tiles of core. Vanilla gives every township a trader except oldwest
+# and roadside: Pregen08k01 and 08k02 carry 20 each (Pregen06k02: 17). The
+# old rule of one per 160 tiles, with villages getting none, put 9 on an 8192
+# map.
+TILES_PER_EXTRA_TRADER = 50
+# Vanilla stands its traders at a town's gateway, the tile where a highway
+# comes in: 16 of Pregen08k01's 20 and 18 of 08k02's are on gateway tiles.
+# A trader goes on the block nearest the gateway, or failing that one of the
+# next nearest.
+TRADER_BLOCK_TRIES = 6
+
+# Outskirts. Every vanilla township but oldwest has an outskirt district of
+# rural lots around its core (rwgmixer.xml: outskirt_district rural .65 for
+# towns and cities, .35-.45 for country towns), and it is most of the ground:
+# 221 of Pregen08k01's 468 town tiles are rural against 170 of core. Rural
+# tiles hold ~3 big buildings each (farms, homesteads) with half the ground
+# built on, where a core tile holds 4-11. Without them a Hydrogen town was a
+# dense core and nothing else: the same building count as vanilla on half the
+# ground.
+#
+# A kind's outskirt share s gives an outskirt ring of OUTSKIRT_AREA_PER_SHARE
+# * s times the core's area; 2.0 reproduces vanilla's rural-to-core ratio.
+OUTSKIRT_AREA_PER_SHARE = 2.0
+# Outskirt lots are built at this share of the settlement's density, and
+# streets there are dropped this often to make the bigger rural blocks.
+OUTSKIRT_DENSITY_SCALE = 0.9
+OUTSKIRT_MERGE = 0.45
+# Every one of the 688 buildings on Pregen08k01's rural tiles carries the
+# rural tag (farms, ranches, barns, rural fillers; mean footprint 3865).
+OUTSKIRT_TAGS = ("rural",)
+# Rural-tagged utilities (cell towers, water towers) are small enough to fit
+# anywhere, and they filled the first outskirts at 400 apiece; a rural lot is
+# a farm or a homestead. Below this footprint edge, a rural POI is left out
+# of the outskirts (unless that would leave the pool nearly empty).
+OUTSKIRT_MIN_EDGE = 30
 # Interior fill probes the block on a lattice this fine.
 INTERIOR_STEP = 8
 
@@ -69,6 +101,7 @@ class Kind:
     street_half_width: int
     trader: bool
     merge: float
+    outskirts: float = 0.0
 
 
 _CITY_DISTRICTS = ((0.35, ("downtown",)),
@@ -76,14 +109,16 @@ _CITY_DISTRICTS = ((0.35, ("downtown",)),
                    (9.0, ("residential", "commercial", "industrial")))
 
 KINDS = {
-    "citybig": Kind("citybig", (28, 40), (110, 140), (1.0, 1.3), _CITY_DISTRICTS, 6, True, 0.05),
-    "city": Kind("city", (10, 15), (100, 130), (1.0, 1.5), _CITY_DISTRICTS, 6, True, 0.08),
+    "citybig": Kind("citybig", (28, 40), (110, 140), (1.0, 1.3), _CITY_DISTRICTS, 6, True, 0.05,
+                    0.65),
+    "city": Kind("city", (10, 15), (100, 130), (1.0, 1.5), _CITY_DISTRICTS, 6, True, 0.08, 0.65),
     "town": Kind("town", (7, 8), (90, 120), (1.0, 2.0),
                  ((0.35, ("commercial", "residential")),
-                  (9.0, ("residential", "countrytown", "commercial"))), 5, True, 0.12),
+                  (9.0, ("residential", "countrytown", "commercial"))), 5, True, 0.12, 0.65),
     "village": Kind("village", (4, 6), (80, 110), (2.0, 4.0),
                     ((0.4, ("countrytown", "commercial")),
-                     (9.0, ("countryresidential", "countrytown", "residential"))), 5, False, 0.15),
+                     (9.0, ("countryresidential", "countrytown", "residential"))), 5, True, 0.15,
+                    0.4),
     "hamlet": Kind("hamlet", (1, 2), (70, 90), (1.0, 2.5),
                    ((9.0, ("countryresidential", "rural", "countrytown")),), 4, False, 0.0),
 }
@@ -106,12 +141,14 @@ class TownPlan:
     regular turns off jitter, superblocks and the wobbly outline (Chicago).
     tags, if set, restricts every district to POIs carrying one of them.
     wilderness is out-of-town POIs per million blocks.
+    outskirts scales every kind's rural outskirt ring (0 for none).
     """
     tiers: dict = field(default_factory=dict)
     wilderness: float = 22.0
     regular: bool = False
     centre_first: bool = False
     tags: tuple = None
+    outskirts: float = 1.0
 
 
 def lot_rules(density):
@@ -173,11 +210,11 @@ def plan_for_preset(preset, map_size, city_density=2, town_density=2):
     if preset == 2:   # Mega-City One: one city from edge to edge
         return TownPlan(tiers={"citybig": Tier(1 if cities else 0, size=_fill_map(map_size, 0.80),
                                                density=1.0)},
-                        wilderness=6.0, centre_first=True)
+                        wilderness=6.0, centre_first=True, outskirts=0.0)
     if preset == 3:   # Chicago: one strict grid, uniform blocks
         return TownPlan(tiers={"citybig": Tier(1 if cities else 0, size=_fill_map(map_size, 0.62),
                                                density=0.85)},
-                        wilderness=10.0, regular=True, centre_first=True)
+                        wilderness=10.0, regular=True, centre_first=True, outskirts=0.0)
     if preset == 1:   # Morioh: suburbs, no skyline
         return TownPlan(tiers={"town": Tier(n("town", towns * 2) + n("city", cities), 1.3, 0.75),
                                "village": Tier(n("village", towns * 1.5), 1.2, 0.7),
@@ -193,14 +230,14 @@ def plan_for_preset(preset, map_size, city_density=2, town_density=2):
                         tags=("industrial", "wasteland", "military", "ruin", "remnant",
                               "downtown", "commercial", "rural"))
     # Standard: the game's own Default counts, built up to vanilla's density.
-    # Pregen08k01 carries ~1945 town POIs and ~480 wilderness ones on 8192;
-    # these land within a few percent of that.
-    return TownPlan(tiers={"citybig": Tier(n("citybig", cities), 1.1, 0.7),
-                           "city": Tier(n("city", cities), 1.1, 0.7),
-                           "town": Tier(n("town", towns), 1.1, 0.7),
-                           "village": Tier(n("village", towns), 1.1, 0.65),
-                           "hamlet": Tier(n("hamlet", towns), 1.1, 0.6)},
-                    wilderness=9.0)
+    # Pregen08k01 carries ~1990 town POIs (1300 in town cores, 690 on rural
+    # outskirts) and ~430 wilderness ones on 8192; these land close to that.
+    return TownPlan(tiers={"citybig": Tier(n("citybig", cities), 1.1, 0.52),
+                           "city": Tier(n("city", cities), 1.1, 0.52),
+                           "town": Tier(n("town", towns), 1.1, 0.52),
+                           "village": Tier(n("village", towns), 1.1, 0.5),
+                           "hamlet": Tier(n("hamlet", towns), 1.1, 0.45)},
+                    wilderness=6.5)
 
 
 def _fill_map(map_size, share):
@@ -221,6 +258,7 @@ class Block:
     z0: int
     x1: int
     z1: int
+    outskirt: bool = False
 
 
 @dataclass
@@ -232,6 +270,8 @@ class Settlement:
     tiles: float = 0.0
     blocks: list = field(default_factory=list)
     streets: list = field(default_factory=list)
+    outskirt_scale: float = 1.0
+    gateways: list = field(default_factory=list)
 
 
 class _Outline:
@@ -243,9 +283,9 @@ class _Outline:
         self.theta = 0.0 if regular else rng.uniform(0, math.pi)
         self.phase = [rng.uniform(0, 2 * math.pi) for _ in range(3)]
 
-    def inside(self, dx, dz):
+    def inside(self, dx, dz, scale=1.0):
         c, s = math.cos(self.theta), math.sin(self.theta)
-        u, v = dx * c + dz * s, -dx * s + dz * c
+        u, v = (dx * c + dz * s) / scale, (-dx * s + dz * c) / scale
         if self.regular:
             return max(abs(u) / self.a, abs(v) / self.b) <= 1.0
         ang = math.atan2(v / self.b, u / self.a)
@@ -279,23 +319,34 @@ def _terrain_ok(terrain, x0, z0, x1, z1):
     return h.size == 0 or float(h.max() - h.min()) <= BLOCK_MAX_RELIEF
 
 
-def lay_out_settlement(rng, kind, tier, centre, map_size, terrain=None, regular=False):
-    """Streets and blocks for one settlement. Returns a Settlement (possibly
-    with no blocks, if the ground refused everything)."""
+def outskirt_factor(kind, outskirts=1.0, regular=False):
+    """How much wider than its core a settlement's outline is once the rural
+    outskirt ring is added: the square root of (1 + ring area / core area)."""
+    if regular:
+        return 1.0
+    return math.sqrt(1.0 + OUTSKIRT_AREA_PER_SHARE * kind.outskirts * max(0.0, outskirts))
+
+
+def lay_out_settlement(rng, kind, tier, centre, map_size, terrain=None, regular=False,
+                       outskirts=1.0):
+    """Streets and blocks for one settlement: a core sized from the kind's
+    tile range and, around it, the rural outskirt ring. Returns a Settlement
+    (possibly with no blocks, if the ground refused everything)."""
     half = map_size // 2
     tiles = rng.uniform(*kind.tiles) * max(0.05, tier.size)
     area = tiles * TILE * TILE
     aspect = 1.0 if regular else rng.uniform(*kind.aspect)
     b = math.sqrt(area / (math.pi * aspect)) if not regular else math.sqrt(area) / 2.0
     a = b * aspect
+    f = outskirt_factor(kind, outskirts, regular)
     # Never larger than the map allows around its centre.
     room = half - 48 - max(abs(centre[0]), abs(centre[1]))
-    scale = min(1.0, room / max(a, b)) if room > 0 else 0.0
+    scale = min(1.0, room / (max(a, b) * f)) if room > 0 else 0.0
     a, b = a * scale, b * scale
     radius = math.sqrt(a * b)
     outline = _Outline(rng, a, b, regular)
     pitch = int(rng.uniform(*kind.pitch)) if not regular else int(np.mean(kind.pitch))
-    extent = max(a, b) * 1.25
+    extent = max(a, b) * f * 1.25
     xs = _grid_lines(rng, centre[0], extent, pitch, regular)
     zs = _grid_lines(rng, centre[1], extent, pitch, regular)
     nx, nz = len(xs) - 1, len(zs) - 1
@@ -303,19 +354,22 @@ def lay_out_settlement(rng, kind, tier, centre, map_size, terrain=None, regular=
     inset = hw + KERB
 
     active = np.zeros((nz, nx), dtype=bool)
+    rural = np.zeros((nz, nx), dtype=bool)
     for j in range(nz):
         for i in range(nx):
             x0, x1, z0, z1 = xs[i], xs[i + 1], zs[j], zs[j + 1]
             if x0 <= -half + 16 or z0 <= -half + 16 or x1 >= half - 16 or z1 >= half - 16:
                 continue
-            if not outline.inside((x0 + x1) / 2 - centre[0], (z0 + z1) / 2 - centre[1]):
+            dx, dz = (x0 + x1) / 2 - centre[0], (z0 + z1) / 2 - centre[1]
+            if not outline.inside(dx, dz, f):
                 continue
             if not _terrain_ok(terrain, x0 + inset, z0 + inset, x1 - inset, z1 - inset):
                 continue
             active[j, i] = True
+            rural[j, i] = not outline.inside(dx, dz)
 
     settlement = Settlement(kind=kind, tier=tier, centre=tuple(centre), radius=radius,
-                            tiles=math.pi * a * b / (TILE * TILE))
+                            tiles=math.pi * a * b / (TILE * TILE), outskirt_scale=f)
     if not active.any():
         return settlement
 
@@ -345,11 +399,12 @@ def lay_out_settlement(rng, kind, tier, centre, map_size, terrain=None, regular=
     # then, so a town is not a perfect chessboard.
     merged = np.zeros((nz, nx), dtype=bool)   # merged[j, i]: cell i joined to i+1
     used = np.zeros_like(active)
-    if not regular and kind.merge > 0:
+    if not regular and (kind.merge > 0 or rural.any()):
         for j in range(nz):
             for i in range(nx - 1):
+                chance = OUTSKIRT_MERGE if rural[j, i] and rural[j, i + 1] else kind.merge
                 if (active[j, i] and active[j, i + 1] and not used[j, i]
-                        and not used[j, i + 1] and rng.random() < kind.merge):
+                        and not used[j, i + 1] and rng.random() < chance):
                     merged[j, i] = True
                     used[j, i] = used[j, i + 1] = True
 
@@ -358,8 +413,9 @@ def lay_out_settlement(rng, kind, tier, centre, map_size, terrain=None, regular=
             if not active[j, i] or (i > 0 and merged[j, i - 1]):
                 continue
             right = xs[i + 2] if merged[j, i] else xs[i + 1]
+            outskirt = bool(rural[j, i] and (not merged[j, i] or rural[j, i + 1]))
             settlement.blocks.append(Block(xs[i] + inset, zs[j] + inset,
-                                           right - inset, zs[j + 1] - inset))
+                                           right - inset, zs[j + 1] - inset, outskirt))
 
     # Streets run along every block edge; collinear edges are joined into
     # one polyline so a street is one road, not a chain of stubs.
@@ -404,6 +460,7 @@ def choose_sites(rng, plan, map_size, terrain=None):
     sites = []
     for kind, tier in wanted:
         r = math.sqrt(np.mean(kind.tiles) * max(0.05, tier.size) * TILE * TILE / math.pi)
+        r *= outskirt_factor(kind, plan.outskirts, plan.regular)
         r = min(r, half * 0.95)
         margin = min(half - 64, r * 0.8 + 64)
         best, best_score = None, -1e9
@@ -441,7 +498,8 @@ def lay_out(rng, plan, map_size, terrain=None):
     """Every settlement of a plan, laid out."""
     out = []
     for kind, tier, centre, _ in choose_sites(rng, plan, map_size, terrain):
-        s = lay_out_settlement(rng, kind, tier, centre, map_size, terrain, plan.regular)
+        s = lay_out_settlement(rng, kind, tier, centre, map_size, terrain, plan.regular,
+                               plan.outskirts)
         if s.blocks:
             out.append(s)
     return out
@@ -520,9 +578,16 @@ class Pool:
         return self.pois[int(idx[min(k, idx.size - 1)])]
 
 
+class Districts(list):
+    """(outer radius, Pool) per district, centre outwards, plus .rural: the
+    Pool the outskirts draw from."""
+    rural = None
+
+
 def district_pools(pois, kind, uses, tags=None):
     """One Pool per district of a kind, each falling back to the broader
-    pool when the tag filter leaves it empty."""
+    pool when the tag filter leaves it empty, and the outskirts' rural
+    pool."""
     def carries(p, wanted):
         return any(t in p.get("tags", ()) for t in wanted)
 
@@ -530,14 +595,21 @@ def district_pools(pois, kind, uses, tags=None):
     town = [p for p in base if not carries(p, ("wilderness",)) or carries(
         p, ("downtown", "commercial", "industrial", "residential", "countrytown",
             "countryresidential", "rural"))] or base
-    out = []
+    out = Districts()
     for outer, wanted in kind.districts:
         members = [p for p in town if carries(p, wanted)] or town
         out.append((outer, Pool(members, uses)))
+    rural = [p for p in town if carries(p, OUTSKIRT_TAGS)]
+    big = [p for p in rural if min(p["size_x"], p["size_z"]) >= OUTSKIRT_MIN_EDGE]
+    if len(big) >= 8:
+        rural = big
+    out.rural = Pool(rural, uses) if rural else out[-1][1]
     return out
 
 
-def _district(pools, settlement, x, z):
+def _district(pools, settlement, x, z, block=None):
+    if block is not None and block.outskirt and getattr(pools, "rural", None) is not None:
+        return pools.rural
     d = math.hypot(x - settlement.centre[0], z - settlement.centre[1]) / max(1.0, settlement.radius)
     for outer, pool in pools:
         if d < outer:
@@ -553,7 +625,7 @@ def fill_settlement(rng, settlement, pools, place, rules=None, traders=None, bud
     compact town rather than a scattered one. Returns buildings placed.
     """
     rules = rules or lot_rules(settlement.tier.density)
-    gap, keep = rules["gap"], rules["keep"]
+    rural_rules = lot_rules(settlement.tier.density * OUTSKIRT_DENSITY_SCALE)
     cx, cz = settlement.centre
     blocks = sorted(settlement.blocks,
                     key=lambda b: ((b.x0 + b.x1) / 2 - cx) ** 2 + ((b.z0 + b.z1) / 2 - cz) ** 2)
@@ -562,37 +634,56 @@ def fill_settlement(rng, settlement, pools, place, rules=None, traders=None, bud
     def room():
         return budget is None or placed < budget
 
-    # Traders: the first on the block nearest the centre, the rest spread as
-    # far from each other as the town allows.
+    # Traders: at the gateways, where highways come into town, as vanilla
+    # stands them; any more spread as far from those and each other as the
+    # town allows. A town no highway reaches has its trader near the centre.
     if traders is not None and len(traders) and settlement.kind.trader and blocks:
-        want = max(1, int(round(settlement.tiles / TILES_PER_TRADER)))
+        want = 1 + int(settlement.tiles // TILES_PER_EXTRA_TRADER)
         mids = np.array([((b.x0 + b.x1) / 2, (b.z0 + b.z1) / 2) for b in blocks])
-        chosen = [0]
-        far = np.hypot(*(mids - mids[0]).T)
-        while len(chosen) < min(want, len(blocks)):
+        targets = [tuple(g) for g in settlement.gateways[:want]] or [tuple(mids[0])]
+        far = np.min([np.hypot(*(mids - np.asarray(t)).T) for t in targets], axis=0)
+        while len(targets) < min(want, len(blocks)):
             k = int(np.argmax(far))
-            chosen.append(k)
+            targets.append(tuple(mids[k]))
             far = np.minimum(far, np.hypot(*(mids - mids[k]).T))
-        for k in chosen:
-            # The chosen block may be too steep or too wet for a trader; the
-            # nearest few others stand in rather than the trader going missing.
-            for n in np.argsort(np.hypot(*(mids - mids[k]).T))[:6]:
+        for t in targets:
+            # The nearest block may be too steep or too wet for a trader; the
+            # next few stand in rather than the trader going missing.
+            done = False
+            for n in np.argsort(np.hypot(*(mids - np.asarray(t)).T))[:TRADER_BLOCK_TRIES]:
                 b = blocks[int(n)]
                 poi = traders.pick(rng, b.x1 - b.x0, b.z1 - b.z0)
-                if poi and place(poi, b.x0, b.z0, 0):
-                    placed += 1
+                if poi is None:
+                    continue
+                # The corner nearest the gateway is where the highway's last
+                # stretch runs, so every corner of the block is tried.
+                fx, fz = poi["size_x"], poi["size_z"]
+                for x, z in ((b.x0, b.z0), (b.x1 - fx, b.z0), (b.x0, b.z1 - fz),
+                             (b.x1 - fx, b.z1 - fz)):
+                    if place(poi, x, z, 0):
+                        placed += 1
+                        done = True
+                        break
+                if done:
                     break
 
     for b in blocks:
         if not room():
             break
+        block_rules = rural_rules if b.outskirt else rules
+        gap, keep = block_rules["gap"], block_rules["keep"]
         w, d = b.x1 - b.x0, b.z1 - b.z0
         if w < 8 or d < 8:
             continue
         # Rows on opposite sides meet back to back in the middle; whatever
-        # they leave is the interior.
-        row_depth_ns = max(8, d // 2)
-        row_depth_ew = max(8, w // 2)
+        # they leave is the interior. A rural lot takes the block's whole
+        # depth, as a farm does on a vanilla rural tile: halving it left room
+        # for nothing bigger than a cell tower.
+        if b.outskirt:
+            row_depth_ns, row_depth_ew = d, w
+        else:
+            row_depth_ns = max(8, d // 2)
+            row_depth_ew = max(8, w // 2)
         # (side, rotation, along-axis start/end, depth limit)
         sides = [("s", 0, b.x0, b.x1, row_depth_ns), ("n", 2, b.x0, b.x1, row_depth_ns),
                  ("w", 3, b.z0, b.z1, row_depth_ew), ("e", 1, b.z0, b.z1, row_depth_ew)]
@@ -602,7 +693,7 @@ def fill_settlement(rng, settlement, pools, place, rules=None, traders=None, bud
             cursor = start
             while cursor < end - 8 and room():
                 pool = _district(pools, settlement, *(
-                    (cursor, b.z0) if side in "sn" else (b.x0, cursor)))
+                    (cursor, b.z0) if side in "sn" else (b.x0, cursor)), block=b)
                 poi = pool.pick(rng, end - cursor, depth)
                 if poi is None:
                     cursor += 4
@@ -626,8 +717,9 @@ def fill_settlement(rng, settlement, pools, place, rules=None, traders=None, bud
                 else:
                     cursor += 4
 
-        if rules["interior"] > 0 and room():
-            placed += _fill_interior(rng, settlement, pools, place, b, rules["interior"], room)
+        if block_rules["interior"] > 0 and room():
+            placed += _fill_interior(rng, settlement, pools, place, b,
+                                     block_rules["interior"], room)
     return placed
 
 
@@ -643,7 +735,7 @@ def _fill_interior(rng, settlement, pools, place, b, keep, room):
             span_x, span_z = b.x1 - x, b.z1 - z
             # size_x runs along x for rotations 0/2 and along z for 1/3.
             along, deep = (span_x, span_z) if rot % 2 == 0 else (span_z, span_x)
-            pool = _district(pools, settlement, x, z)
+            pool = _district(pools, settlement, x, z, block=b)
             poi = pool.pick(rng, along, deep)
             if poi is None or rng.random() > keep:
                 continue
@@ -661,6 +753,8 @@ def _fill_interior(rng, settlement, pools, place, b, keep, room):
 COVERAGE_KNOTS = ((0.0, 0.105), (0.2, 0.22), (0.5, 0.525), (0.7, 0.62), (1.0, 0.70))
 MEAN_FOOTPRINT = {"citybig": 1400, "city": 1300, "town": 1080, "village": 1000,
                   "hamlet": 625}
+# Outskirts draw from the rural pool, whose farms and homesteads are big.
+OUTSKIRT_FOOTPRINT = 3900
 
 
 def estimate_buildings(settlements):
@@ -674,6 +768,11 @@ def estimate_buildings(settlements):
     total = 0.0
     for s in settlements:
         share = float(np.interp(s.tier.density, xs, ys))
-        ground = sum((b.x1 - b.x0) * (b.z1 - b.z0) for b in s.blocks)
-        total += ground * share / MEAN_FOOTPRINT.get(s.kind.name, 1100)
+        rural_share = float(np.interp(s.tier.density * OUTSKIRT_DENSITY_SCALE, xs, ys))
+        for b in s.blocks:
+            ground = (b.x1 - b.x0) * (b.z1 - b.z0)
+            if b.outskirt:
+                total += ground * rural_share / OUTSKIRT_FOOTPRINT
+            else:
+                total += ground * share / MEAN_FOOTPRINT.get(s.kind.name, 1100)
     return int(total)

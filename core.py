@@ -163,7 +163,7 @@ def _stage_seed(seed, stage):
     return None if seed is None else [int(seed), stage]
 
 
-SEED_TERRAIN, SEED_BIOMES, SEED_SPAWNS = 1, 2, 3
+SEED_TERRAIN, SEED_BIOMES, SEED_SPAWNS, SEED_WATER = 1, 2, 3, 4
 
 
 def resolve_target(settings):
@@ -290,9 +290,11 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
 
     with diagnostics.stage("water", size=settings.size):
         biome_rgb = np.array(Image.open(biome_png).convert("RGB"))
-        # Water is terrain, not a biome colour. Basins are carved into real
-        # lakes here and the flood seeds go into water_info.xml later.
-        water, water_seeds = map_generator.carve_water(height, settings.water)
+        # Water is terrain, not a biome colour. Basins and rivers are carved
+        # here; their levels go into splat4 and the flood seeds into
+        # water_info.xml later.
+        water, water_seeds, water_levels = map_generator.carve_water(
+            height, settings.water, seed=_stage_seed(seed, SEED_WATER))
 
     # Cities are packed BEFORE the splat maps and world files are written, and
     # with the live heightmap: the packer levels the ground under every lot and
@@ -308,7 +310,10 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
             style_preset=settings.preset, target_pois=resolve_target(settings),
             water_mask=water, seed=seed,
             city_density=settings.cities, town_density=settings.towns,
-            road_sink=roads, height_array=height)
+            road_sink=roads, height_array=height, water_levels=water_levels)
+        # A causeway may have been built over a flood seed.
+        half = settings.size // 2
+        water_seeds = [s for s in water_seeds if water[s[2] + half, s[0] + half]]
         with open(prefabs) as f:
             placed = sum(1 for line in f if "<decoration" in line)
         map_generator.write_dtm(os.path.join(target, "dtm.raw"), height)
@@ -316,7 +321,9 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
     step(4)
     with diagnostics.stage("splats", size=settings.size):
         splat_png = map_generator.generate_splatmaps(
-            target, size=settings.size, height_array=height, roads=roads)
+            target, size=settings.size, height_array=height, roads=roads,
+            water_levels=water_levels)
+        del water_levels
 
     step(5)
     with diagnostics.stage("world-files", size=settings.size):

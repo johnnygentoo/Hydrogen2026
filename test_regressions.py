@@ -579,7 +579,7 @@ def t_lakes(tmp):
     # the surface), so without seeds "Lakes" meant dry hollows.
     size = 2048
     _, _, h = mg.generate_heightmap(tmp, size=size, water_mode=3, seed=SEED)
-    mask, seeds = mg.carve_water(h, 3)
+    mask, seeds, _ = mg.carve_water(h, 3, seed=SEED)
     assert mask.any() and seeds, "no lakes were made from a Rivers & Lakes terrain"
     half = size // 2
     labels, count = mg._label_runs(mask)
@@ -609,19 +609,21 @@ def t_water_share(tmp):
     assert 0.02 < share < 0.15, f"'Lakes' floods {share:.0%} of the map"
 
 
-@test("roads stay out of the water and highways go around lakes")
+@test("roads stay out of the water: streets end at it, highways cross on causeways")
 def t_roads_dry(tmp):
+    # Highways once treated water as impassable; when rivers split the map the
+    # towns either side were joined by a straight line clipped to land, a
+    # highway with a gap in it. They now cross on a causeway, and once packed
+    # no road stands in water.
     import random
     size = 2048
-    _, _, h = mg.generate_heightmap(tmp, size=size, water_mode=3, seed=SEED)
-    mask, _ = mg.carve_water(h, 3)
-    if not mask.any():
+    _, _, h0 = mg.generate_heightmap(tmp, size=size, water_mode=3, seed=SEED)
+    mask0, _, levels0 = mg.carve_water(h0, 3, seed=SEED)
+    if not mask0.any():
         return
     half = size // 2
-    for preset in range(5):
-        roads = poi_packer.build_road_network(size, preset, random.Random(2),
-                                              water_mask=mask, height_array=h)
-        assert roads, f"preset {preset} has no roads"
+
+    def wet_samples(roads, mask):
         wet = total = 0
         for line in roads:
             for (x0, z0), (x1, z1) in zip(line, line[1:]):
@@ -629,12 +631,27 @@ def t_roads_dry(tmp):
                 for sx, sz in zip(np.linspace(x0, x1, n), np.linspace(z0, z1, n)):
                     total += 1
                     wet += bool(mask[int(sz) + half, int(sx) + half])
-        assert wet <= 0.01 * total, f"preset {preset}: {wet}/{total} road samples in water"
-        for hx, hz in roads.hubs:
-            assert not mask[hz + half, hx + half], f"preset {preset}: hub in a lake"
+        return wet, total
+
+    for preset in range(5):
+        mask, h, levels = mask0.copy(), h0.copy(), levels0.copy()
+        sink = poi_packer.RoadNetwork()
+        poi_packer.pack_cities(tmp, map_size=size, poi_db_path=DB, style_preset=preset,
+                               seed=2, target_pois=300, water_mask=mask, height_array=h,
+                               road_sink=sink, water_levels=levels)
+        assert sink, f"preset {preset} has no roads"
+        streets = poi_packer.RoadNetwork(sink[sink.trunk_count:])
+        wet, total = wet_samples(streets, mask0)
+        assert wet <= 0.01 * total, f"preset {preset}: {wet}/{total} street samples in water"
+        wet, total = wet_samples(sink, mask)
+        assert wet == 0, f"preset {preset}: {wet}/{total} road samples still in water"
+        assert not (levels[~mask]).any(), f"preset {preset}: a causeway kept its water level"
+        for hx, hz in sink.hubs:
+            assert not mask0[hz + half, hx + half], f"preset {preset}: hub in a lake"
+    mask = mask0
     # Every settlement is joined: a spanning tree needs n - 1 highways.
     routed = poi_packer.build_road_network(size, 0, random.Random(2),
-                                           water_mask=mask, height_array=h)
+                                           water_mask=mask, height_array=h0)
     assert routed.trunk_count >= len(routed.settlements) - 1, \
         f"{len(routed.settlements)} settlements but only {routed.trunk_count} highways"
 
@@ -747,14 +764,16 @@ def t_lakes_survive_packing(tmp):
     size = 2048
     for preset in (0, 2, 3):
         _, _, h = mg.generate_heightmap(tmp, size=size, water_mode=3, seed=SEED + preset)
-        mask, seeds = mg.carve_water(h, 3)
+        mask, seeds, levels = mg.carve_water(h, 3, seed=SEED + preset)
         assert seeds, "no lakes to test with"
         poi_packer.pack_cities(tmp, map_size=size, poi_db_path=DB, style_preset=preset,
                                seed=preset, target_pois=800, water_mask=mask,
-                               height_array=h)
+                               height_array=h, water_levels=levels)
         half = size // 2
         labels, _ = mg._label_runs(mask)
         for x, y, z in seeds:
+            if not mask[z + half, x + half]:
+                continue   # under a causeway
             comp = labels == labels[z + half, x + half]
             rim = mg._dilate8(comp) & ~comp
             assert h[rim].min() / 256.0 >= y + 1, \
@@ -862,6 +881,152 @@ def t_core_bake(tmp):
         assert not os.path.exists(os.path.join(r.world_dir, core.INCOMPLETE_MARKER))
         digests.append(open(os.path.join(r.world_dir, "prefabs.xml")).read())
     assert digests[0] == digests[1], "one seed baked two different worlds"
+
+
+@test("splat4 carries the water: blue is each body's surface level, nothing else")
+def t_splat4_water(tmp):
+    # Every RWG world the game ships (and every third-party map that loads
+    # without a water_info.xml) marks its water as splat4 blue = surface
+    # height, 30 for RWG. splat4 was written empty, so the only water a
+    # Hydrogen world had was flood seeds.
+    size = 1024
+    _, _, h = mg.generate_heightmap(tmp, size=size, water_mode=3, seed=SEED)
+    mask, seeds, levels = mg.carve_water(h, 3, seed=SEED)
+    assert mask.any(), "no water to test with"
+    mg.generate_splatmaps(tmp, size=size, height_array=h, water_levels=levels)
+    s4 = np.array(Image.open(os.path.join(tmp, "splat4.png")))
+    assert s4.shape == (size, size, 4)
+    assert not s4[:, :, [0, 1, 3]].any(), "splat4 R, G and A must stay 0"
+    blue = s4[:, :, 2]
+    assert ((blue > 0) == mask).all(), "splat4 water differs from the water mask"
+    assert (h[mask] / 256.0 < blue[mask]).all(), "splat4 marks water on dry ground"
+    half = size // 2
+    for x, y, z in seeds:
+        assert blue[z + half, x + half] == y, "a flood seed disagrees with splat4's level"
+
+
+@test("water is vanilla-deep and no river drags its lakes into a pit")
+def t_water_depth(tmp):
+    # Lakes were 1.25 blocks deep at the shore and 10 at most; vanilla's
+    # median is 22. And each river took its level from ground an earlier
+    # river had already cut, and from the floors of the lakes it crossed, so
+    # an 8192 map's water stood at y=10, forty blocks below the land.
+    size = 2048
+    _, _, h = mg.generate_heightmap(tmp, size=size, water_mode=3, seed=SEED)
+    basins = mg.water_mask_from_height(h, 3)
+    floor = float(h[~basins].min()) / 256.0
+    mask, _, levels = mg.carve_water(h, 3, seed=SEED)
+    wet = levels > 0
+    assert wet.any()
+    lowest = int(levels[wet].min())
+    assert lowest >= floor - mg.RIVER_FREEBOARD - 1, \
+        f"water stands at y={lowest}, below the lowest dry ground ({floor:.0f})"
+    depth = levels[wet] - h[wet] / 256.0
+    assert np.median(depth) >= 15, f"median water depth is {np.median(depth):.1f} blocks"
+    assert depth.min() >= mg.LAKE_MIN_DEPTH - 0.01, "a water cell is shallower than the shore"
+
+
+@test("rivers wind through the valleys and join, instead of ruling lines")
+def t_rivers(tmp):
+    size = 2048
+    _, _, h = mg.generate_heightmap(tmp, size=size, water_mode=0, seed=SEED)
+    before = h.copy()
+    rivers = mg.carve_rivers(h, np.random.default_rng(SEED))
+    assert rivers.any(), "no rivers"
+    # Valleys: river water runs over ground lower than the map's typical.
+    assert np.median(before[rivers]) < np.median(before), \
+        "rivers do not keep to low ground"
+    # One connected system or a few, never a hairline per river.
+    labels, count = mg._label_runs(rivers)
+    assert count <= mg.river_count(size) + 2, f"rivers broke into {count} pieces"
+
+
+@test("towns have vanilla's rural outskirts, built with rural lots")
+def t_outskirts(tmp):
+    # Every vanilla township has an outskirt district of rural tiles: 221 of
+    # Pregen08k01's 468 town tiles, holding ~3 farms and homesteads apiece.
+    # Hydrogen towns were the dense core alone.
+    import towns
+    db = {p["name"]: p for p in json.load(open(DB))}
+    _, _, h = mg.generate_heightmap(tmp, size=4096, water_mode=0, elev_mode=0, seed=SEED)
+    sink = poi_packer.RoadNetwork()
+    path = poi_packer.pack_cities(tmp, map_size=4096, poi_db_path=DB, seed=3,
+                                  height_array=h, road_sink=sink, wilderness_pois=0)
+    rural_ground = core_ground = 0
+    rural = []
+    placed = [(m.group(1), int(m.group(2)), int(m.group(3))) for m in re.finditer(
+        r'name="([^"]+)" position="(-?\d+),\d+,(-?\d+)"', open(path).read())]
+    for s in sink.settlements:
+        for b in s.blocks:
+            area = (b.x1 - b.x0) * (b.z1 - b.z0)
+            if b.outskirt:
+                rural_ground += area
+                rural += [n for n, x, z in placed if b.x0 <= x < b.x1 and b.z0 <= z < b.z1
+                          and "trader" not in n]
+            else:
+                core_ground += area
+    share = rural_ground / max(1, rural_ground + core_ground)
+    assert 0.3 < share < 0.7, f"outskirts are {share:.0%} of town ground"
+    assert rural, "nothing was built on the outskirts"
+    tagged = sum("rural" in db[n]["tags"] for n in rural) / len(rural)
+    assert tagged > 0.9, f"only {tagged:.0%} of outskirt buildings are rural"
+    mean = np.mean([db[n]["size_x"] * db[n]["size_z"] for n in rural])
+    assert mean > 2000, f"outskirt lots average {mean:.0f}; vanilla's farms average 3865"
+    # Mega-City is one city edge to edge: no fields in it.
+    roads = poi_packer.build_road_network(2048, poi_packer.PRESET_MEGACITY,
+                                          __import__("random").Random(1))
+    assert not any(b.outskirt for s in roads.settlements for b in s.blocks)
+
+
+@test("every town gets a trader, at the gateway where its highway comes in")
+def t_traders(tmp):
+    # Vanilla: every township but oldwest has a trader (Pregen08k01 and 08k02
+    # carry 20), and 16-18 of them stand on gateway tiles. Villages got none
+    # and the rest stood in the centre: 9 traders on an 8192 map.
+    _, _, h = mg.generate_heightmap(tmp, size=4096, water_mode=0, elev_mode=0, seed=SEED)
+    sink = poi_packer.RoadNetwork()
+    path = poi_packer.pack_cities(tmp, map_size=4096, poi_db_path=DB, seed=4,
+                                  height_array=h, road_sink=sink, wilderness_pois=0)
+    traders = [(int(m.group(1)), int(m.group(2))) for m in re.finditer(
+        r'name="[^"]*[Tt]rader[^"]*" position="(-?\d+),\d+,(-?\d+)"', open(path).read())]
+    want = [s for s in sink.settlements if s.kind.trader]
+    assert len(traders) >= len(want), f"{len(traders)} traders for {len(want)} towns"
+    for s in want:
+        if not s.gateways:
+            continue
+        gx, gz = s.gateways[0]
+        tx, tz = min(traders, key=lambda t: np.hypot(t[0] - gx, t[1] - gz))
+        to_gate = np.hypot(tx - gx, tz - gz)
+        to_centre = np.hypot(tx - s.centre[0], tz - s.centre[1])
+        # Within one vanilla tile of the gateway, or at least nearer it than
+        # the centre (a village's centre is barely a tile from its edge).
+        assert to_gate <= 150 or to_gate < to_centre, \
+            f"a {s.kind.name}'s trader is {to_gate:.0f} from its gateway, {to_centre:.0f} from its centre"
+
+
+@test("Standard lands on vanilla's density")
+def t_standard_density(tmp):
+    import core
+    st = core.BakeSettings(size=8192, preset=0, mod_paths=["x"], seed=5)
+    per = core.estimate_poi_capacity(st) / (8192 * 8192 / 1e6)
+    assert 28 < per < 45, f"Standard estimates {per:.1f} POIs per million blocks; vanilla 36"
+
+
+@test("no prefab is sunk into bedrock")
+def t_bedrock_floor(tmp):
+    # house_old_ranch_13's basement is 44 blocks deep; on low ground beside
+    # deep water its bottom would sit under y=0.
+    size = 1024
+    h = np.full((size, size), 30 * 256, dtype=np.uint16)
+    db = os.path.join(tmp, "db.json")
+    for offset, expect in ((-44, False), (-10, True)):
+        json.dump([{"name": "deep_test", "size_x": 20, "size_y": 50, "size_z": 20,
+                    "y_offset": offset, "tags": ["wilderness"]}], open(db, "w"))
+        path = poi_packer.pack_cities(tmp, map_size=size, poi_db_path=db, seed=1,
+                                      height_array=h.copy(), wilderness_pois=20,
+                                      plan=__import__("towns").TownPlan(tiers={}))
+        n = open(path).read().count("<decoration")
+        assert (n > 0) == expect, f"y_offset {offset}: {n} placed"
 
 
 def main():

@@ -317,8 +317,9 @@ class TerrainPage(QWizardPage):
         left.addRow("Elevation", self.elev)
         left.addRow("Water bodies", self.water)
         left.addRow("", hint(
-            "Rivers &amp; Lakes carves valleys through the map. More water "
-            "means less buildable land, so fewer towns will fit."))
+            "Rivers &amp; Lakes runs rivers down the valleys, joining the "
+            "lakes; highways cross them on causeways. More water means less "
+            "buildable land, so fewer towns will fit."))
         lay.addLayout(left, 1)
 
         self.preview = PreviewPane()

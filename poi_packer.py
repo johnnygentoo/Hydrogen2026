@@ -21,6 +21,12 @@ TRUNK_HALF_WIDTH = 8
 ROUTE_CELL_MIN = 8
 ROUTE_GRID = 512
 ROUTE_SLOPE_COST = 6.0
+# Extra cost of a routing cell of water. Highways used to treat water as
+# impassable, so once rivers crossed the map the towns either side of one were
+# joined by a straight line clipped to land -- a highway with a gap in it.
+# Water is now crossed on a causeway, at a price that makes a road prefer a
+# river's narrows to a lake and a detour to a long crossing.
+ROUTE_WATER_COST = 30.0
 # Simplification tolerance for the routed path, in cells.
 ROUTE_SIMPLIFY = 1.5
 
@@ -74,6 +80,11 @@ RELAX_ITERATIONS = 12
 # The world is 256 blocks tall. A skyscraper whose roof would poke through that
 # ceiling gets clipped by the game, so it is refused instead.
 WORLD_HEIGHT = 255
+# And it has a floor. A prefab's YOffset sinks it below the ground it stands
+# on -- house_old_ranch_13's basement goes 44 blocks down, bunker_00 and the
+# deepest caves 30 -- so on low ground near deep water the bottom of the
+# prefab would sit in or under bedrock (y=0). Its lowest block must clear this.
+MIN_POI_BOTTOM = 3
 
 PRESET_STANDARD, PRESET_MORIOH, PRESET_MEGACITY, PRESET_CHICAGO, PRESET_WASTELAND = range(5)
 
@@ -207,8 +218,8 @@ class _Terrain:
 
     def route(self, a, b, avoid=None):
         """
-        A* from world point a to world point b across land, 8-connected,
-        paying extra to climb. Returns a polyline in world coordinates, or
+        A* from world point a to world point b, 8-connected, paying extra to
+        climb and a lot extra to cross water (see build_crossings). Returns a polyline in world coordinates, or
         None if b cannot be reached (an island, or a hub ringed by water).
         avoid, a coarse bool grid like self.water, marks cells the route may
         not cross (other towns); the cells around both ends are always open.
@@ -219,12 +230,12 @@ class _Terrain:
             return None
         n = self.n
         h = self.height
-        water = self.water
+        wet = self.water
+        blocked = np.zeros_like(wet)
         if avoid is not None:
-            water = water | avoid
+            blocked = avoid.copy()
             for cx, cz in (sa, sb):
-                water[max(0, cz - 2):cz + 3, max(0, cx - 2):cx + 3] = self.water[
-                    max(0, cz - 2):cz + 3, max(0, cx - 2):cx + 3]
+                blocked[max(0, cz - 2):cz + 3, max(0, cx - 2):cx + 3] = False
         best = {sa: 0.0}
         came = {}
         heap = [(0.0, sa)]
@@ -242,10 +253,13 @@ class _Terrain:
             hc = h[cz, cx]
             for dx, dz, d in steps:
                 nx, nz = cx + dx, cz + dz
-                if nx < 0 or nz < 0 or nx >= n or nz >= n or water[nz, nx]:
+                if nx < 0 or nz < 0 or nx >= n or nz >= n or blocked[nz, nx]:
                     continue
-                slope = abs(float(h[nz, nx]) - float(hc)) / (d * cell)
-                ng = g + d * (1.0 + ROUTE_SLOPE_COST * slope)
+                if wet[nz, nx]:
+                    ng = g + d * (1.0 + ROUTE_WATER_COST)
+                else:
+                    slope = abs(float(h[nz, nx]) - float(hc)) / (d * cell)
+                    ng = g + d * (1.0 + ROUTE_SLOPE_COST * slope)
                 nxt = (nx, nz)
                 if ng < best.get(nxt, float("inf")):
                     best[nxt] = ng
@@ -343,6 +357,9 @@ def build_road_network(map_size, style_preset, rng, city_density=2, town_density
     for i, j in towns.highway_links(settlements):
         a = towns.gateway(settlements[i], settlements[j].centre)
         b = towns.gateway(settlements[j], settlements[i].centre)
+        # Where a highway comes into town is where vanilla puts the trader.
+        settlements[i].gateways.append(a)
+        settlements[j].gateways.append(b)
         line = terrain.route(a, b, avoid=avoid)
         if line is None:
             highways.extend(terrain.clip_to_land(_polyline([a, b])))
@@ -361,6 +378,48 @@ def build_road_network(map_size, style_preset, rng, city_density=2, town_density
     roads.hubs = tuple(st.centre for st in settlements) or ((0, 0),)
     roads.settlements = tuple(settlements)
     return roads
+
+
+# A causeway stands this many blocks wide either side of the road surface.
+CAUSEWAY_SHOULDER = 3
+
+
+def build_crossings(height, water_mask, water_levels, roads):
+    """
+    Raises a causeway wherever a highway crosses water: the road and its
+    shoulders become dry ground one block above the surface they cross, and
+    leave the water mask and the level map. Both sides of a causeway keep the
+    same level, so neither drains into the other. Returns cells filled.
+    """
+    from PIL import Image, ImageDraw
+    if water_mask is None or not water_mask.any() or not roads.trunk_count:
+        return 0
+    size = height.shape[0]
+    half = size // 2
+    img = Image.new("L", (size, size), 0)
+    draw = ImageDraw.Draw(img)
+    for i in range(roads.trunk_count):
+        line = roads[i]
+        hw = roads.half_width(i) + CAUSEWAY_SHOULDER
+        pts = [(x + half, z + half) for x, z in line]
+        if len(pts) >= 2:
+            draw.line(pts, fill=255, width=2 * hw, joint="curve")
+    road = np.asarray(img) > 0
+    del img
+    zs, xs = np.nonzero(road & water_mask)
+    if zs.size == 0:
+        return 0
+    if water_levels is not None:
+        lv = water_levels[zs, xs].astype(np.int32)
+    else:
+        # No level map: the shore around the crossing is the best guess.
+        lv = np.full(zs.size, int(np.median(height[~water_mask][::97])) // DTM_UNITS_PER_BLOCK)
+    deck = (lv + 1) * DTM_UNITS_PER_BLOCK + GROUND_FRACTION
+    height[zs, xs] = np.maximum(height[zs, xs], deck).astype(np.uint16)
+    water_mask[zs, xs] = False
+    if water_levels is not None:
+        water_levels[zs, xs] = 0
+    return int(zs.size)
 
 
 def _road_half_width(roads, index):
@@ -606,9 +665,11 @@ def _upsample_rows(coarse, cell, rows, cols):
 
 def flatten_settlements(height, settlements, frozen=None):
     """
-    Eases the ground under every settlement into a gently sloping surface
-    before streets and lots are graded, the way the game's own generator
-    levels its town tiles. Inside the town the terrain becomes the heavily
+    Eases the ground under every settlement, outskirts included, into a
+    gently sloping surface before streets and lots are graded, the way the
+    game's own generator levels its town tiles (rural ones too). Leaving the
+    outskirts to level lot by lot left 3-block steps between neighbouring
+    farms on Mountainous ground. Inside the town the terrain becomes the heavily
     averaged ground, limited to TOWN_MAX_SLOPE; outside it blends back to
     natural terrain over TOWN_SKIRT blocks. Lakes and their shores are
     untouched.
@@ -617,14 +678,15 @@ def flatten_settlements(height, settlements, frozen=None):
     half = size // 2
     c = TOWN_CELL
     for st in settlements:
-        if not st.blocks:
+        core = st.blocks
+        if not core:
             continue
         inset = st.kind.street_half_width + towns.KERB
         pad = inset + TOWN_SKIRT + TOWN_BLUR
-        x0 = max(0, (min(b.x0 for b in st.blocks) + half - pad) // c * c)
-        z0 = max(0, (min(b.z0 for b in st.blocks) + half - pad) // c * c)
-        x1 = min(size, -(-(max(b.x1 for b in st.blocks) + half + pad) // c) * c)
-        z1 = min(size, -(-(max(b.z1 for b in st.blocks) + half + pad) // c) * c)
+        x0 = max(0, (min(b.x0 for b in core) + half - pad) // c * c)
+        z0 = max(0, (min(b.z0 for b in core) + half - pad) // c * c)
+        x1 = min(size, -(-(max(b.x1 for b in core) + half + pad) // c) * c)
+        z1 = min(size, -(-(max(b.z1 for b in core) + half + pad) // c) * c)
         nx, nz = (x1 - x0) // c, (z1 - z0) // c
         if nx < 2 or nz < 2:
             continue
@@ -632,7 +694,7 @@ def flatten_settlements(height, settlements, frozen=None):
         coarse = natural.reshape(nz, c, nx, c).mean(axis=(1, 3), dtype=np.float32)
 
         town = np.zeros((nz, nx), dtype=bool)
-        for b in st.blocks:
+        for b in core:
             bx0 = (b.x0 + half - inset - x0) // c
             bz0 = (b.z0 + half - inset - z0) // c
             bx1 = -(-(b.x1 + half + inset - x0) // c)
@@ -764,7 +826,7 @@ def settle_terrain(height, lots, fixed_extra=None, frozen=None):
 def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_preset=0,
                 target_pois=None, water_mask=None, seed=None,
                 city_density=2, town_density=2, wilderness_pois=None,
-                road_sink=None, height_array=None, plan=None):
+                road_sink=None, height_array=None, plan=None, water_levels=None):
     """
     Lays out the settlements, fills them with buildings, scatters the
     wilderness, and writes prefabs.xml.
@@ -790,6 +852,9 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
 
     road_sink, if given, receives the road polylines; a RoadNetwork sink also
     receives which are highways and how wide each is, for the splat map.
+
+    water_levels, carve_water's uint8 level map, is updated in place along
+    with water_mask where a highway crosses water on a causeway.
     """
     start = time.time()
     rng = random.Random(seed)
@@ -822,6 +887,10 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
     roads = build_road_network(map_size, style_preset, rng, water_mask=water_mask,
                                height_array=height_array, plan=plan)
     stamp_roads(grid, roads)
+    if height_array is not None and water_mask is not None:
+        filled = build_crossings(height_array, water_mask, water_levels, roads)
+        if filled:
+            print(f"[Hydrogen2026] Highways cross water on {filled} blocks of causeway.")
     frozen = None
     if height_array is not None and water_mask is not None and water_mask.any():
         frozen = map_generator._dilate8(water_mask)
@@ -875,8 +944,9 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
         if (hi - lo) > MAX_LOT_SLOPE_BLOCKS * DTM_UNITS_PER_BLOCK:
             return True
         ground = int(np.median(patch)) // DTM_UNITS_PER_BLOCK
-        roof = ground + 1 + poi.get("y_offset", 0) + poi.get("size_y", 0)
-        return roof > WORLD_HEIGHT
+        bottom = ground + 1 + poi.get("y_offset", 0)
+        roof = bottom + poi.get("size_y", 0)
+        return roof > WORLD_HEIGHT or bottom < MIN_POI_BOTTOM
 
     placed = []
     c = towns.CLEARANCE

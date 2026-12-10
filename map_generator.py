@@ -56,9 +56,12 @@ BIOME_OUTPUT_MIN = 512
 # Downsample factor for deciding where water sits. Larger = fewer, bigger lakes.
 WATER_BASIN_BLOCKS = 32
 
-# Share of the map under water per Water Bodies setting (Ponds, Lakes,
-# Rivers & Lakes). Pregen08k01 is about 6% water.
-WATER_AREA_SHARE = {1: 0.03, 2: 0.07, 3: 0.12}
+# Share of the map given to lake basins per Water Bodies setting (Ponds,
+# Lakes, Rivers & Lakes). Rivers come on top of this. The shipped worlds mark
+# 5% (Pregen08k01) to 12.5% (Pregen08k02, Pregen06k02) of the map as water in
+# splat4. Rivers & Lakes used to spend most of its 12% on four straight
+# trenches; the lakes now keep the Lakes share and the rivers add ~2-3%.
+WATER_AREA_SHARE = {1: 0.03, 2: 0.07, 3: 0.07}
 
 
 def _percentile_thresholds(arr, pcts, max_samples=4_000_000):
@@ -221,23 +224,40 @@ def water_mask_from_height(height_array, water_mode, basin_blocks=None):
 # Water
 # --------------------------------------------------------------------------
 #
-# The game does not infer water from terrain. Navezgane ships water_info.xml
-# with 39 <Water pos="x, y, z"/> seeds; sampling its dtm.raw at each one shows
-# the seed's y is the SURFACE level (77, 72, 57...) and the terrain under the
-# seed is 2-9 blocks lower. The game floods outward from each seed at that
-# level, so a lake is only a lake if (a) the terrain inside sits below the
-# level and (b) every cell on its rim sits above it, or the flood escapes
-# across the map. carve_water() makes both true by construction.
+# The game does not infer water from terrain. A generated world carries its
+# water in splat4.png: the BLUE channel is the water surface height in blocks
+# on every water cell and 0 elsewhere, R, G and A all zero. Every world that
+# loads without a water_info.xml does this -- Pregen06k/08k (blue 30 on 1-12%
+# of the map, RWG's fixed water height) and the third-party Undead-III maps
+# (blue 30 on 42-59%, their sea) -- and the open-source Gnostic map editor
+# reads and writes it the same way. Water stands only where the ground is
+# below that level.
+#
+# Navezgane, hand-built, instead ships water_info.xml with 39
+# <Water pos="x, y, z"/> flood seeds whose y is the surface level. Both are
+# written: splat4 is what RWG worlds use, the seeds cost nothing.
+#
+# Either way a lake is only a lake if (a) the terrain inside sits below the
+# level and (b) every cell on its rim sits above it, or the water escapes
+# across the map. carve_water() makes both true by construction, and every
+# connected body of water -- a river and the lakes it runs through -- gets
+# one level, so no surface steps down into another and drains it.
 
 # Coarse grid used to find lake components; the basin field is smoothed at
 # 32-block scale so nothing is lost at 4.
 LAKE_LABEL_CELL = 4
-# Shallowest and deepest water, in blocks, and how fast the bed falls away
-# from the shore.
-LAKE_MIN_DEPTH = 1.25
-LAKE_MAX_DEPTH = 10.0
-LAKE_DEPTH_PER_BLOCK = 0.6
-LAKE_EROSION_STEPS = 16
+# Water depth (blocks) against distance from the shore (blocks). Vanilla's
+# water is deep: sampling splat4 against dtm.raw in Pregen08k01/08k02 gives a
+# median depth of 22 blocks, 9-12 deep one block out from the shore and
+# ~0.3 deeper per block after that, down to 29. The old bowl started at 1.25
+# and stopped at 10, so every lake was a wading pool. This rises a little
+# more gently at the edge, so a player can walk out, and meets vanilla's
+# curve by ~16 blocks out.
+LAKE_DEPTH_KNOTS = ((1, 2.0), (2, 4.0), (4, 7.5), (8, 11.5), (16, 15.5),
+                    (30, 19.5), (45, 22.0))
+LAKE_MIN_DEPTH = LAKE_DEPTH_KNOTS[0][1]
+LAKE_MAX_DEPTH = LAKE_DEPTH_KNOTS[-1][1]
+LAKE_EROSION_STEPS = LAKE_DEPTH_KNOTS[-1][0]
 # Flood seeds are laid on a grid across each lake so a large one is filled
 # from many points, as Navezgane's are (4-5 seeds per lake).
 LAKE_SEED_SPACING = 96
@@ -323,24 +343,314 @@ def _erode4(m):
     return out
 
 
-def carve_water(height, water_mode, basin_blocks=None):
+# --------------------------------------------------------------------------
+# Rivers (Rivers & Lakes only)
+# --------------------------------------------------------------------------
+#
+# Rivers used to be four straight lines from edge to edge, cut to one fixed
+# floor 12 blocks below the lowest terrain whatever they crossed. Every lake
+# they touched became one body of water whose level was set by the trench, so
+# on an 8192 map 200 of 255 flood seeds sat at y=10 -- lakes 40 blocks down
+# at the bottom of cliffs, carved to bedrock. A river now follows the valleys
+# from one side of the map to the other, its banks are graded back to the
+# land, and it shares one level with every lake it runs through.
+
+# Rivers are routed on this many cells across the map, whatever its size, so a
+# preview and the full map route the same way.
+RIVER_GRID = 256
+# Half-width of the water, in blocks, drawn per river.
+RIVER_HALF_WIDTH = (9.0, 15.0)
+# How steeply the banks climb back to the land (blocks up per block out), and
+# how far out a bank may be cut at most.
+RIVER_BANK_SLOPE = 1.5
+RIVER_MAX_BANK = 96
+# The river's surface sits this far below the lowest ground on its course.
+RIVER_FREEBOARD = 2
+# Routing: how much more a cell costs per unit of normalised height (so the
+# route keeps to the valleys), and how much low-frequency noise bends it.
+RIVER_HEIGHT_COST = 14.0
+RIVER_MEANDER = 0.8
+# A river that comes within this many routing cells of one already laid
+# joins it at the nearest point. A cost penalty for running close instead
+# held rivers exactly that far apart down the same valley.
+RIVER_JOIN_CELLS = 5
+
+
+def river_count(size):
+    """Rivers per map: 2 on 4096, 4 on 8192, 6 on 12288 and up -- vanilla's
+    rwgmixer.xml asks 3-10 (default 6) of a large world."""
+    return int(min(6, max(2, round(size / 2048))))
+
+
+def _route_river(coarse, rng, avoid=None):
     """
-    Turns the basin mask into lakes the game will actually fill.
+    Cheapest path across `coarse` (normalised heights, n x n) from a point on
+    one edge to a point on the opposite edge, where a cell costs more the
+    higher it is. Returns a list of (col, row) cells.
+    """
+    import heapq
+    n = coarse.shape[0]
+    noise = _fbm(n, max(2, n // 24), 3, 0.5, rng)
+    cost = (1.0 + RIVER_HEIGHT_COST * coarse + RIVER_MEANDER * noise).astype(np.float64)
+    # Ends are drawn clear of `avoid` (rivers already laid): a river starting
+    # beside another joined it at once and was thrown away, and each wasted
+    # route costs most of a second.
+    for _ in range(32):
+        a = int(rng.integers(n // 10, n - n // 10))
+        b = int(rng.integers(n // 10, n - n // 10))
+        if rng.random() < 0.5:
+            start, goal = (0, a), (n - 1, b)          # west to east
+        else:
+            start, goal = (a, 0), (b, n - 1)          # north to south
+        if avoid is None or not (avoid[start[1], start[0]] or avoid[goal[1], goal[0]]):
+            break
+    best = np.full((n, n), np.inf)
+    came = {}
+    best[start[1], start[0]] = 0.0
+    heap = [(0.0, start)]
+    steps = ((1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+             (1, 1, 1.41421), (1, -1, 1.41421), (-1, 1, 1.41421), (-1, -1, 1.41421))
+    while heap:
+        f, cur = heapq.heappop(heap)
+        if cur == goal:
+            break
+        cx, cz = cur
+        g = best[cz, cx]
+        if f > g + max(abs(goal[0] - cx), abs(goal[1] - cz)) + 1e-6:
+            continue   # stale: a cheaper way here was queued after this one
+        for dx, dz, d in steps:
+            nx, nz = cx + dx, cz + dz
+            if nx < 0 or nz < 0 or nx >= n or nz >= n:
+                continue
+            ng = g + d * 0.5 * (cost[cz, cx] + cost[nz, nx])
+            if ng < best[nz, nx]:
+                best[nz, nx] = ng
+                came[(nx, nz)] = cur
+                h = max(abs(goal[0] - nx), abs(goal[1] - nz))
+                heapq.heappush(heap, (ng + h, (nx, nz)))
+    if goal not in came:
+        return None
+    path = [goal]
+    while path[-1] != start:
+        path.append(came[path[-1]])
+    path.reverse()
+    return path
+
+
+def _chaikin(points, rounds=3):
+    """Corner-cutting smoothing; the ends stay put."""
+    pts = [tuple(map(float, p)) for p in points]
+    for _ in range(rounds):
+        if len(pts) < 3:
+            break
+        out = [pts[0]]
+        for (x0, z0), (x1, z1) in zip(pts, pts[1:]):
+            out.append((0.75 * x0 + 0.25 * x1, 0.75 * z0 + 0.25 * z1))
+            out.append((0.25 * x0 + 0.75 * x1, 0.25 * z0 + 0.75 * z1))
+        out.append(pts[-1])
+        pts = out
+    return pts
+
+
+def _band_distance(size, line, max_d):
+    """uint8 [z, x] distance (blocks, rounded) from the polyline out to max_d;
+    255 beyond. line is in image coordinates."""
+    from PIL import ImageDraw
+    img = Image.new("L", (size, size), 255)
+    draw = ImageDraw.Draw(img)
+    for k in range(int(max_d), -1, -1):
+        draw.line(line, fill=k, width=2 * k + 1, joint="curve")
+    return np.asarray(img)
+
+
+def carve_rivers(height, rng, count=None, lakes=None):
+    """
+    Cuts `count` rivers into height (uint16 [z, x], in place) and returns the
+    bool [z, x] mask of river water. Each river's channel is cut below the
+    lowest ground on its course and its banks graded up at RIVER_BANK_SLOPE,
+    so the water is held in; carve_water then sets the final level and bed
+    with the lakes.
+
+    Every river's level is taken from the terrain as it was before any river
+    was cut, and not from inside the lakes (bool [z, x]) it runs through:
+    reading it from ground an earlier river had already carved stepped each
+    river below the last, and reading it from a lake's floor drained the lake.
+    """
+    size = height.shape[0]
+    count = river_count(size) if count is None else count
+    n = min(RIVER_GRID, size)
+    c = size // n
+    blocks = height[:n * c, :n * c].reshape(n, c, n, c)
+    coarse = blocks.mean(axis=(1, 3), dtype=np.float32)
+    floor = blocks.min(axis=(1, 3)).astype(np.float32) / 256.0
+    if lakes is not None and lakes.any():
+        wet = lakes[:n * c, :n * c].reshape(n, c, n, c).any(axis=(1, 3))
+        floor[wet] = np.inf
+    lo, hi = float(coarse.min()), float(coarse.max())
+    norm = (coarse - lo) / max(hi - lo, 1e-6)
+    scale = size / 8192.0
+    plans = []
+    laid = []          # (col, row) cells of every river laid so far
+    joined = np.zeros((n, n), dtype=bool)
+    for _ in range(count * 3):
+        if len(plans) >= count:
+            break
+        path = _route_river(norm, rng, joined)
+        if not path:
+            continue
+        # A river that nears one already laid joins it there, as a
+        # tributary, rather than running alongside it down the same valley.
+        for i, (x, z) in enumerate(path):
+            if joined[z, x]:
+                if i < n // 5:
+                    path = None
+                    break
+                old = np.asarray(laid)
+                k = int(np.argmin((old[:, 0] - x) ** 2 + (old[:, 1] - z) ** 2))
+                path = path[:i + 1] + [tuple(int(v) for v in old[k])]
+                break
+        if not path:
+            continue
+        cols = np.array([p[0] for p in path])
+        rows = np.array([p[1] for p in path])
+        course = floor[rows, cols]
+        course = course[np.isfinite(course)]
+        if course.size == 0:
+            continue
+        level = int(course.min()) - RIVER_FREEBOARD
+        if level < LAKE_MIN_LEVEL:
+            continue
+        mark = np.zeros((n, n), dtype=bool)
+        mark[rows, cols] = True
+        for _ in range(RIVER_JOIN_CELLS):
+            mark = _dilate8(mark)
+        joined |= mark
+        laid.extend(path)
+        pts = _simplify_cells(path, 1.0)
+        pts = [((x + 0.5) * c, (z + 0.5) * c) for x, z in pts]
+        # Run the ends off the map so the river does not stop at a wall.
+        (x0, z0), (x1, z1) = pts[0], pts[1]
+        pts[0] = (x0 - (x1 - x0) * 4, z0 - (z1 - z0) * 4)
+        ex, ez = path[-1]
+        if ex in (0, n - 1) or ez in (0, n - 1):
+            (x0, z0), (x1, z1) = pts[-1], pts[-2]
+            pts[-1] = (x0 - (x1 - x0) * 4, z0 - (z1 - z0) * 4)
+        hw = float(rng.uniform(*RIVER_HALF_WIDTH)) * max(0.5, scale ** 0.5)
+        plans.append((_chaikin(pts, 3), hw, level))
+
+    rivers = np.zeros(height.shape, dtype=bool)
+    for line, hw, level in plans:
+        dist = _band_distance(size, line, int(hw + RIVER_MAX_BANK))
+        zs, xs = np.nonzero(dist < 255)
+        if zs.size == 0:
+            continue
+        d = dist[zs, xs].astype(np.float32)
+        del dist
+        ground = height[zs, xs]
+        target = np.where(d < hw, level - LAKE_MIN_DEPTH,
+                          level + 1 + (d - hw) * RIVER_BANK_SLOPE) * 256.0
+        height[zs, xs] = np.minimum(ground, np.clip(target, 0, 65535)).astype(np.uint16)
+        wet = d < hw
+        rivers[zs[wet], xs[wet]] = True
+    return rivers
+
+
+def _simplify_cells(path, tolerance):
+    """Douglas-Peucker on grid cells, iteratively (a river path can be long)."""
+    if len(path) < 3:
+        return list(path)
+    keep = np.zeros(len(path), dtype=bool)
+    keep[0] = keep[-1] = True
+    pts = np.asarray(path, dtype=np.float64)
+    stack = [(0, len(path) - 1)]
+    while stack:
+        i, j = stack.pop()
+        if j - i < 2:
+            continue
+        a, b = pts[i], pts[j]
+        ab = b - a
+        norm = float(np.hypot(*ab))
+        seg = pts[i + 1:j] - a
+        if norm:
+            dd = np.abs(ab[0] * seg[:, 1] - ab[1] * seg[:, 0]) / norm
+        else:
+            dd = np.hypot(seg[:, 0], seg[:, 1])
+        k = int(np.argmax(dd))
+        if dd[k] > tolerance:
+            m = i + 1 + k
+            keep[m] = True
+            stack += [(i, m), (m, j)]
+    return [tuple(p) for p in pts[keep]]
+
+
+# Shore distance is exact out to this many blocks; beyond it, where depth
+# changes by a fraction of a block per block, it is measured on a grid this
+# much coarser. Eroding a map-wide river system 45 times at full resolution
+# took ten seconds on an 8192 map.
+SHORE_EXACT = 8
+SHORE_COARSE = 4
+
+
+def _shore_distance(comp, open_edge):
+    """Blocks from each water cell to the nearest dry cell (4-connected),
+    capped at LAKE_EROSION_STEPS + 1. open_edge marks cells on the map edge,
+    which are not shore."""
+    dist = np.zeros(comp.shape, dtype=np.int16)
+    cur = comp
+    for k in range(1, SHORE_EXACT + 1):
+        nxt = _erode4(cur) | (cur & open_edge)
+        dist[cur & ~nxt] = k
+        cur = nxt
+        if not cur.any():
+            return dist
+    f = SHORE_COARSE
+    zn, xn = -(-comp.shape[0] // f), -(-comp.shape[1] // f)
+    pad = np.zeros((zn * f, xn * f), dtype=bool)
+    pad[:comp.shape[0], :comp.shape[1]] = comp
+    edge = np.zeros_like(pad)
+    edge[:comp.shape[0], :comp.shape[1]] = open_edge
+    small = pad.reshape(zn, f, xn, f).all(axis=(1, 3))
+    small_edge = edge.reshape(zn, f, xn, f).any(axis=(1, 3))
+    sd = np.zeros(small.shape, dtype=np.int16)
+    cur_s = small
+    steps = -(-(LAKE_EROSION_STEPS + 1) // f) + 1
+    for k in range(1, steps + 1):
+        nxt = _erode4(cur_s) | (cur_s & small_edge)
+        sd[cur_s & ~nxt] = k
+        cur_s = nxt
+        if not cur_s.any():
+            break
+    sd[cur_s] = steps + 1
+    far = np.repeat(np.repeat(sd, f, axis=0), f, axis=1)[:comp.shape[0], :comp.shape[1]]
+    far = np.maximum(SHORE_EXACT + 1, far.astype(np.int32) * f - f // 2)
+    dist[cur] = np.minimum(far[cur], LAKE_EROSION_STEPS + 1)
+    return dist
+
+
+def carve_water(height, water_mode, basin_blocks=None, seed=None):
+    """
+    Turns the basin mask, and on Rivers & Lakes the rivers, into water the
+    game will actually fill.
 
     height (uint16 [z, x], dtm units) is modified in place. Returns
-    (mask, seeds): mask is the bool [z, x] water mask for the packer and the
-    overview; seeds is a list of (x, y, z) world-coordinate flood seeds for
-    water_info.xml, y being the surface level in blocks.
+    (mask, seeds, levels): mask is the bool [z, x] water mask for the packer
+    and the overview; seeds is a list of (x, y, z) world-coordinate flood
+    seeds for water_info.xml, y being the surface level in blocks; levels is
+    the uint8 [z, x] surface level of every water cell (0 on land), which is
+    splat4's blue channel.
 
-    For each connected basin the surface level is one block below the lowest
-    point of the rim, so water cannot spill; the bed is then carved to a bowl
-    below that level, shallow at the shore and up to LAKE_MAX_DEPTH in the
-    middle. River trenches (water mode 3) are cut to a constant floor by the
-    heightmap generator and so become long level lakes by the same rule.
+    For each connected body of water the surface level is one block below the
+    lowest point of its rim, so water cannot spill; the bed is then carved
+    below that level along LAKE_DEPTH_KNOTS, shallow at the shore and deep in
+    the middle.
     """
     mask = water_mask_from_height(height, water_mode, basin_blocks)
+    if water_mode == 3:
+        rng = np.random.default_rng(seed)
+        mask |= carve_rivers(height, rng, lakes=mask)
+    levels = np.zeros(height.shape, dtype=np.uint8)
     if not mask.any():
-        return mask, []
+        return mask, [], levels
 
     size = height.shape[0]
     half = size // 2
@@ -349,6 +659,8 @@ def carve_water(height, water_mode, basin_blocks=None):
     labels, count = _label_runs(coarse)
     seeds = []
     kept = 0
+    knot_d = np.array([k[0] for k in LAKE_DEPTH_KNOTS], dtype=np.float32)
+    knot_v = np.array([k[1] for k in LAKE_DEPTH_KNOTS], dtype=np.float32)
 
     for lab in range(1, count + 1):
         rows, cols = np.nonzero(labels == lab)
@@ -376,28 +688,37 @@ def carve_water(height, water_mode, basin_blocks=None):
         if level < LAKE_MIN_LEVEL:
             mask[z0:z1, x0:x1][comp] = False
             continue
+        level = min(level, 255)
 
-        # Distance to the shore, in blocks, by repeated erosion.
-        dist = np.zeros(comp.shape, dtype=np.int16)
-        cur = comp
-        for k in range(1, LAKE_EROSION_STEPS + 1):
-            nxt = _erode4(cur)
-            dist[cur & ~nxt] = k
-            cur = nxt
-            if not cur.any():
-                break
-        dist[cur] = LAKE_EROSION_STEPS + 1
-        depth = np.clip(LAKE_MIN_DEPTH + (dist - 1) * LAKE_DEPTH_PER_BLOCK,
-                        LAKE_MIN_DEPTH, LAKE_MAX_DEPTH).astype(np.float32)
+        # Distance to the shore, in blocks, by repeated erosion. Water running
+        # off the map edge is not shore: erosion treats the edge as open.
+        open_edge = np.zeros_like(comp)
+        if z0 == 0:
+            open_edge[0, :] = True
+        if z1 == size:
+            open_edge[-1, :] = True
+        if x0 == 0:
+            open_edge[:, 0] = True
+        if x1 == size:
+            open_edge[:, -1] = True
+        dist = _shore_distance(comp, open_edge)
+        # Only the water cells: a river system spans the whole map, and full
+        # float32 depth and bed arrays over its bounding box cost 2 GB at 16384.
+        cz, cx = np.nonzero(comp)
+        d = dist[cz, cx]
+        del open_edge
+        depth = np.interp(d, knot_d, knot_v).astype(np.float32)
         bed = np.maximum(level - depth, 1.0) * 256.0
-        h[comp] = np.minimum(h[comp].astype(np.float32), bed[comp]).astype(np.uint16)
+        h[cz, cx] = np.minimum(h[cz, cx].astype(np.float32), bed).astype(np.uint16)
+        levels[z0:z1, x0:x1][cz, cx] = level
+        del depth, bed
 
         # Flood seeds: a grid across the interior, or the single deepest cell.
-        inner = comp & (dist >= 3)
-        zs, xs = np.nonzero(inner)
-        picked = [(x, z) for z, x in zip(zs, xs)
-                  if (z + z0) % LAKE_SEED_SPACING == LAKE_SEED_SPACING // 2
-                  and (x + x0) % LAKE_SEED_SPACING == LAKE_SEED_SPACING // 2]
+        keep = d >= 3
+        zs, xs = cz[keep], cx[keep]
+        on_grid = (((zs + z0) % LAKE_SEED_SPACING == LAKE_SEED_SPACING // 2)
+                   & ((xs + x0) % LAKE_SEED_SPACING == LAKE_SEED_SPACING // 2))
+        picked = list(zip(xs[on_grid].tolist(), zs[on_grid].tolist()))
         if not picked:
             flat = int(np.argmax(dist))
             picked = [(flat % comp.shape[1], flat // comp.shape[1])]
@@ -405,17 +726,18 @@ def carve_water(height, water_mode, basin_blocks=None):
             seeds.append((int(x + x0 - half), int(level), int(z + z0 - half)))
         kept += 1
 
-    print(f"[Hydrogen2026] Water: {kept} lakes, {len(seeds)} flood seeds, "
+    print(f"[Hydrogen2026] Water: {kept} bodies, {len(seeds)} flood seeds, "
           f"{100.0 * mask.mean():.1f}% of the map.")
-    return mask, seeds
+    return mask, seeds, levels
 
 
 def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2,
                        detail_size=None, preview_dir=None, seed=None):
     """
-    Generates the 16-bit dtm.raw heightmap. If water_mode == 3, carves river
-    trenches into the low-resolution grid before upscaling, so the bicubic pass
-    turns 1px trenches into wide smooth canyons.
+    Generates the 16-bit dtm.raw heightmap: the dry land only. Lakes and
+    rivers are cut into it afterwards by carve_water, which needs the
+    full-resolution ground to grade their banks; water_mode is accepted for
+    call-compatibility.
 
     The same seed gives the same terrain. The noise grids depend on the world
     size (detail_size), not the output resolution, so a small preview drawn
@@ -448,25 +770,6 @@ def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2,
     feature_cells = max(2, round(world / float(feature_blocks)))
     field = _fbm(work, feature_cells, octaves, persistence, rng) ** gamma
     raw_noise = (floor + field * (ceiling - floor)).astype(np.float32)
-    grid_size = work
-
-    if water_mode == 3:
-        print("[Hydrogen2026] Carving river trenches into heightmap...")
-        for _ in range(4):
-            x0, y0 = 0, int(rng.integers(0, grid_size))
-            x1, y1 = grid_size - 1, int(rng.integers(0, grid_size))
-            dist = int(np.hypot(x1 - x0, y1 - y0)) * 2
-            if dist <= 0:
-                continue
-            for sx, sy in zip(np.linspace(x0, x1, dist), np.linspace(y0, y1, dist)):
-                ix = int(sx) + int(rng.integers(-6, 7))
-                iy = int(sy) + int(rng.integers(-6, 7))
-                if 0 <= ix < grid_size and 0 <= iy < grid_size:
-                    # Carve a trench a few cells wide so it survives the upscale
-                    # as a river rather than a hairline.
-                    lo_i, hi_i = max(0, iy - 2), min(grid_size, iy + 3)
-                    lo_j, hi_j = max(0, ix - 2), min(grid_size, ix + 3)
-                    raw_noise[lo_i:hi_i, lo_j:hi_j] = max(DTM_MIN, floor - 3000)
 
     smooth_img = Image.fromarray(raw_noise, mode="F").resize(
         (size, size), Image.Resampling.BICUBIC
@@ -538,7 +841,7 @@ def _write_relief_preview(png_path, height, max_px=1600):
 
 
 def generate_splatmaps(world_dir, size, height_array=None, roads=None,
-                       road_width=10):
+                       road_width=10, water_levels=None):
     """
     Generates splat1-4.png.
 
@@ -546,7 +849,7 @@ def generate_splatmaps(world_dir, size, height_array=None, roads=None,
       splat1  R=255 everywhere (opaque base terrain layer), GBA unused
       splat2  fully zero
       splat3  the ROAD map: R+A = asphalt, G+A = gravel, B always 0
-      splat4  sparse, B channel only
+      splat4  the WATER map: B = surface height in blocks on water, else 0
     All four are RGBA.
 
     splat3 is not a rock overlay. Cropping Pregen08k01 around its POIs shows
@@ -562,6 +865,10 @@ def generate_splatmaps(world_dir, size, height_array=None, roads=None,
     is painted road_width wide. Painting highways at street width left six
     blocks of every graded highway as bare dirt. height_array is accepted for
     call-compatibility and not needed.
+
+    water_levels is carve_water's uint8 [z, x] level map. splat4 was written
+    empty, so a world's lakes existed only as water_info.xml flood seeds,
+    which no RWG world uses; every shipped RWG world carries its water here.
     """
     from PIL import ImageDraw
 
@@ -604,7 +911,11 @@ def generate_splatmaps(world_dir, size, height_array=None, roads=None,
     write("splat1", lambda a: a[:, :, 0].fill(255))   # opaque base layer
     write("splat2", lambda a: None)                   # zero in every shipped world
     splat3_path = write("splat3", fill_splat3)
-    write("splat4", lambda a: None)                   # B channel only, left empty
+    def fill_splat4(arr):
+        if water_levels is not None:
+            arr[:, :, 2] = water_levels   # surface height; R, G, A stay 0
+
+    write("splat4", fill_splat4)
 
     print(f"[Hydrogen2026] splat maps baked in {time.time() - start:.2f}s "
           f"(roads cover {coverage:.2f}% of splat3).")
