@@ -194,7 +194,9 @@ class TownPlan:
     wilderness is out-of-town POIs per million blocks.
     outskirts scales every kind's rural outskirt ring (0 for none).
     shape is one of TOWN_SHAPES or "mixed"; streets one of STREET_PATTERNS or
-    "mixed". traders is a TraderPlan.
+    "mixed". traders is a TraderPlan. highways is one of HIGHWAY_NETWORKS
+    (which towns are joined), routes one of HIGHWAY_ROUTES (how the road
+    between them runs).
     """
     tiers: dict = field(default_factory=dict)
     wilderness: float = 22.0
@@ -205,6 +207,19 @@ class TownPlan:
     shape: str = "mixed"
     streets: str = "mixed"
     traders: TraderPlan = field(default_factory=TraderPlan)
+    highways: str = "default"
+    routes: str = "default"
+
+
+# minimal: just enough highway that every town can be driven to (a tree);
+# default: that, plus a road to the second-nearest town where it closes a
+# short loop; dense: roads to the second and third nearest, so most towns
+# have three or four ways out.
+HIGHWAY_NETWORKS = ("minimal", "default", "dense")
+# direct: highways keep close to a straight line and cut through hills;
+# default: they bend to keep their grade; winding: they follow the contours
+# and wander, back-road style.
+HIGHWAY_ROUTES = ("direct", "default", "winding")
 
 
 def lot_rules(density):
@@ -663,11 +678,12 @@ def lay_out(rng, plan, map_size, terrain=None):
     return out
 
 
-def highway_links(settlements):
+def highway_links(settlements, network="default"):
     """
     Which settlements a highway joins: a minimum spanning tree over their
-    centres, so every town is reachable, plus each settlement's second
-    nearest neighbour where that closes a short loop.
+    centres, so every town is reachable, plus (network default) each
+    settlement's second nearest neighbour where that closes a short loop,
+    or (dense) its second and third nearest within a longer reach.
     """
     n = len(settlements)
     if n < 2:
@@ -683,14 +699,18 @@ def highway_links(settlements):
                    key=lambda p: dist(*p))
         links.append((i, j))
         inside.add(j)
+    if network == "minimal":
+        return links
+    extra, reach = ((1,), 1.6) if network != "dense" else ((1, 2), 2.4)
     have = {frozenset(l) for l in links}
     for i in range(n):
         near = sorted((j for j in range(n) if j != i), key=lambda j: dist(i, j))
-        if len(near) > 1:
-            j = near[1]
-            if frozenset((i, j)) not in have and dist(i, j) < 1.6 * dist(i, near[0]):
-                links.append((i, j))
-                have.add(frozenset((i, j)))
+        for e in extra:
+            if len(near) > e:
+                j = near[e]
+                if frozenset((i, j)) not in have and dist(i, j) < reach * dist(i, near[0]):
+                    links.append((i, j))
+                    have.add(frozenset((i, j)))
     return links
 
 

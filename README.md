@@ -64,15 +64,22 @@ Worlds are written to:
 - **World size** — 4096 to 16384. A 16384 map takes about 90 seconds and 6.5 GB
   of RAM.
 - **Elevation** — Flat through Extreme; 8 to 224 blocks of relief, calibrated so Default sits at vanilla's ~50-block lowlands with mountains as the exception rather than the rule.
-- **Water bodies** — Ponds, Lakes or Rivers & Lakes (about 3%, 7% or 7% plus
-  rivers). Basins are carved into real lakes with a level surface and a rim
-  above it, as deep as vanilla's (median ~20 blocks, shallow at the shore).
-  Rivers follow the valleys across the map, join one another as tributaries
-  and share one level with the lakes they run through. Each body's surface
-  level is written to `splat4.png`'s blue channel, which is how every RWG
-  world the game ships stores its water, and flood seeds go to
-  `water_info.xml` as well. Highways cross water on causeways; no building is
-  placed in it.
+- **Water** — set separately: **Lakes** (None, Few, Default, Many: about 0, 3,
+  7 or 12% of the map), **Lake Size** (Ponds scattered in hollows all over
+  the map, Mixed sizes, or Big lakes in the lowlands), **Rivers** (None, Few,
+  Default, Many), **River Width** (Creeks, Default, Wide) and **River Course**
+  (Direct, Winding, Very winding). Basins are carved into real lakes with a
+  level surface and a rim above it: a block deep at the edge, shelving to
+  vanilla's ~20 blocks in the middle. Rivers follow the valleys, join one
+  another as tributaries, and are a few blocks deep so they can be waded or
+  swum. A river never runs more than 40 blocks below the ground it passes;
+  where a ridge is higher it ends and starts again beyond. Every shore is
+  graded so you can walk out of the water: the bank is a block above the
+  surface and climbs at most 0.6 blocks per block for the first 16 blocks,
+  getting steeper only gradually after that. Each body's surface level is
+  written to `splat4.png`'s blue channel, which is how every RWG world the
+  game ships stores its water, and flood seeds go to `water_info.xml` as
+  well. Highways cross water on causeways; no building is placed in it.
 - **Biomes** — relative weights for the five game biomes: forest, burnt forest,
   desert, snow, wasteland.
 - **Architectural style** — five town plans: Standard (the game's own
@@ -121,10 +128,17 @@ are stored north-up (row 0 is the north edge). Read that way, all of vanilla's
 splat4 water lies over low ground and its splat3 roads over graded ground,
 so every map image is flipped on the way out.
 
-**Landform** (Landscape page) shapes the terrain: Rolling hills (the classic
-look), Mountain ranges, Mesas (flat-topped tiers with cliffs), Canyons (a
-plateau cut by winding gorges), Craters, or Mixed, which gives each region of
-the map its own. The preview shades the relief so the choice shows.
+**Landscape** features are set one by one, like vanilla's sliders: **Mountain
+Ranges**, **Mesas** (flat-topped tiers with cliffs), **Canyons** (plateau cut
+by winding gorges) and **Craters**, each None, A little, Some or Lots. Ranges,
+mesas and canyons each take their share of the map in regions of their own;
+craters are scattered over whatever is there. All None is the classic rolling
+hills. Turning one on leaves the others where they were.
+
+**Highway Network** (Minimal: just enough for every town to be reachable;
+Default; Dense: more loops) and **Highway Routes** (Direct, cutting through
+hills; Default, bending to keep the grade; Winding back roads) shape the roads
+between towns.
 
 **Town shapes** and **Street layout** (Towns page) vary the settlements: round,
 long (strung along the highway to the next town), star or sprawling outlines;

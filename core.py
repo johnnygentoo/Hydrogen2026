@@ -46,6 +46,20 @@ BIOME_LABELS = ["None", "Sparse", "Normal", "Heavy", "All"]
 # Index i of each label list is the value stored in BakeSettings.
 LANDFORM_LABELS = ["Rolling hills", "Mountain ranges", "Mesas", "Canyons",
                    "Craters", "Mixed (all of them, region by region)"]
+# Each landform feature on its own (BakeSettings.landforms), as vanilla's
+# separate sliders: how much of the map it takes.
+LANDFORM_FEATURES = list(map_generator.LANDFORM_FEATURES)
+LANDFORM_FEATURE_LABELS = {"ranges": "Mountain Ranges", "mesas": "Mesas",
+                           "canyons": "Canyons", "craters": "Craters"}
+LANDFORM_AMOUNT_LABELS = ["None", "A little", "Some", "Lots"]
+LAKE_LABELS = ["None", "Few", "Default", "Many"]
+LAKE_SIZE_LABELS = ["Ponds", "Mixed sizes", "Big lakes"]
+RIVER_LABELS = ["None", "Few", "Default", "Many"]
+RIVER_WIDTH_LABELS = ["Creeks", "Default", "Wide"]
+RIVER_COURSE_LABELS = ["Direct", "Winding", "Very winding"]
+HIGHWAY_LABELS = ["Minimal (every town reachable)", "Default", "Dense (more loops)"]
+ROUTE_LABELS = ["Direct (cuts through hills)", "Default (keeps its grade)",
+                "Winding back roads"]
 TOWN_SHAPE_LABELS = ["Mixed", "Round", "Long (along the highway)", "Star", "Sprawling"]
 TOWN_SHAPES = ["mixed", "round", "long", "star", "sprawl"]
 STREET_LABELS = ["Mixed", "Organic", "Strict grid", "Old town (tight centre)"]
@@ -80,6 +94,17 @@ class BakeSettings:
     biomes: dict = field(default_factory=lambda: {k: 2 for k in BIOME_KEYS})
     # Indices into the *_LABELS lists above.
     landform: int = 0
+    # {feature: index into LANDFORM_AMOUNT_LABELS}; when set it replaces
+    # the single landform choice above.
+    landforms: dict = None
+    # Water, each on its own. None follows the single `water` setting.
+    lakes: int = None
+    lake_size: int = 1
+    rivers: int = None
+    river_width: int = 1
+    river_course: int = 1
+    highways: int = 1
+    routes: int = 1
     town_shape: int = 0
     streets: int = 0
     traders: int = 2
@@ -204,7 +229,27 @@ def _pick(labels, i, default=0):
 
 
 def landform(settings):
+    """The landform map_generator is given: the per-feature mix if one is
+    set, else the single choice."""
+    if settings.landforms is not None:
+        return {k: int(settings.landforms.get(k, 0) or 0) for k in LANDFORM_FEATURES}
     return _pick(map_generator.LANDFORMS, settings.landform)
+
+
+def water_plan(settings):
+    """The map_generator.WaterPlan a bake uses. Lakes and rivers left as None
+    follow the old single Water setting (None, Ponds, Lakes, Rivers & Lakes)."""
+    if settings.lakes is None and settings.rivers is None:
+        return map_generator.WaterPlan.from_mode(settings.water)
+    lakes = settings.lakes
+    if lakes is None:
+        lakes = (0, 1, 2, 2)[settings.water] if 0 <= settings.water < 4 else 2
+    rivers = settings.rivers
+    if rivers is None:
+        rivers = 2 if settings.water == 3 else 0
+    return map_generator.WaterPlan.from_choices(
+        lakes=lakes, lake_size=settings.lake_size, rivers=rivers,
+        river_width=settings.river_width, course=settings.river_course)
 
 
 def town_plan(settings):
@@ -214,6 +259,8 @@ def town_plan(settings):
                                  settings.cities, settings.towns)
     plan.shape = _pick(TOWN_SHAPES, settings.town_shape)
     plan.streets = _pick(STREET_PATTERNS, settings.streets)
+    plan.highways = _pick(towns.HIGHWAY_NETWORKS, settings.highways, 1)
+    plan.routes = _pick(towns.HIGHWAY_ROUTES, settings.routes, 1)
     plan.traders = towns.TraderPlan(
         count=_pick(towns.TRADER_COUNTS, settings.traders, 2),
         placement=_pick(TRADER_PLACES, settings.trader_place),
@@ -342,6 +389,9 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
              settings.towns, settings.town_shape, settings.streets, settings.traders,
              settings.trader_place, settings.trader_spacing, settings.roadside_traders,
              seed)
+    log.info("bake landforms=%s water=%r roads=%s/%s", landform(settings),
+             water_plan(settings), _pick(towns.HIGHWAY_NETWORKS, settings.highways, 1),
+             _pick(towns.HIGHWAY_ROUTES, settings.routes, 1))
 
     os.makedirs(target, exist_ok=True)
     marker = os.path.join(target, INCOMPLETE_MARKER)
@@ -386,7 +436,8 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
         # here; their levels go into splat4 and the flood seeds into
         # water_info.xml later.
         water, water_seeds, water_levels = map_generator.carve_water(
-            height, settings.water, seed=_stage_seed(seed, SEED_WATER))
+            height, settings.water, seed=_stage_seed(seed, SEED_WATER),
+            plan=water_plan(settings))
 
     # Cities are packed BEFORE the splat maps and world files are written, and
     # with the live heightmap: the packer levels the ground under every lot and

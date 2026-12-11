@@ -92,13 +92,43 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         self.size_combo = self.add_dropdown(
             left_box, "World Size", [str(s) for s in core.WORLD_SIZES],
             core.WORLD_SIZES.index(8192))
-        self.elev_combo = self.add_dropdown(left_box, "Landscape / Elevation", ["Flat", "Smooth Hills", "Default", "Mountainous", "Extreme"], 2)
-        self.landform_combo = self.add_dropdown(left_box, "Landform", core.LANDFORM_LABELS, 0)
-        self.water_combo = self.add_dropdown(left_box, "Water Bodies", ["None", "Ponds Only", "Lakes", "Rivers & Lakes"], 3)
+        land_title = Gtk.Label(label="Landscape")
+        land_title.add_css_class("title-2")
+        land_title.set_halign(Gtk.Align.START)
+        land_title.set_margin_top(12)
+        left_box.append(land_title)
+        self.elev_combo = self.add_dropdown(left_box, "Elevation", core.ELEVATION_LABELS, 2)
+        # Each feature on its own, like vanilla's sliders; all None is the
+        # plain rolling hills.
+        self.landform_combos = {}
+        for key in core.LANDFORM_FEATURES:
+            self.landform_combos[key] = self.add_dropdown(
+                left_box, core.LANDFORM_FEATURE_LABELS[key], core.LANDFORM_AMOUNT_LABELS, 0)
+
+        water_title = Gtk.Label(label="Water")
+        water_title.add_css_class("title-2")
+        water_title.set_halign(Gtk.Align.START)
+        water_title.set_margin_top(12)
+        left_box.append(water_title)
+        self.lakes_combo = self.add_dropdown(left_box, "Lakes", core.LAKE_LABELS, 2)
+        self.lake_size_combo = self.add_dropdown(left_box, "Lake Size", core.LAKE_SIZE_LABELS, 1)
+        self.rivers_combo = self.add_dropdown(left_box, "Rivers", core.RIVER_LABELS, 2)
+        self.river_width_combo = self.add_dropdown(left_box, "River Width", core.RIVER_WIDTH_LABELS, 1)
+        self.river_course_combo = self.add_dropdown(left_box, "River Course", core.RIVER_COURSE_LABELS, 1)
+        self.lakes_combo.connect("notify::selected", self._water_sensitivity)
+        self.rivers_combo.connect("notify::selected", self._water_sensitivity)
+
+        towns_title = Gtk.Label(label="Towns & Roads")
+        towns_title.add_css_class("title-2")
+        towns_title.set_halign(Gtk.Align.START)
+        towns_title.set_margin_top(12)
+        left_box.append(towns_title)
         self.cities_combo = self.add_dropdown(left_box, "Cities", ["None", "Few", "Default", "Many", "Mega Cities"], 2)
         self.towns_combo = self.add_dropdown(left_box, "Towns", ["None", "Few", "Default", "Many"], 2)
         self.shape_combo = self.add_dropdown(left_box, "Town Shapes", core.TOWN_SHAPE_LABELS, 0)
         self.streets_combo = self.add_dropdown(left_box, "Street Layout", core.STREET_LABELS, 0)
+        self.highways_combo = self.add_dropdown(left_box, "Highway Network", core.HIGHWAY_LABELS, 1)
+        self.routes_combo = self.add_dropdown(left_box, "Highway Routes", core.ROUTE_LABELS, 1)
 
         start_title = Gtk.Label(label="Start Position & Traders")
         start_title.add_css_class("title-2")
@@ -265,6 +295,12 @@ class HydrogenWindow(Gtk.ApplicationWindow):
             self.trader_list_box.append(check)
         self._trader_sensitivity()
 
+    def _water_sensitivity(self, *_):
+        self.lake_size_combo.set_sensitive(self.lakes_combo.get_selected() > 0)
+        rivers = self.rivers_combo.get_selected() > 0
+        self.river_width_combo.set_sensitive(rivers)
+        self.river_course_combo.set_sensitive(rivers)
+
     def _trader_sensitivity(self, *_):
         on = self.traders_combo.get_selected() > 0
         for w in (self.trader_place_combo, self.trader_spacing_combo,
@@ -325,7 +361,11 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         button.set_sensitive(False)
 
         world_size = core.WORLD_SIZES[self.size_combo.get_selected()]
-        water_mode = self.water_combo.get_selected()
+        lakes = self.lakes_combo.get_selected()
+        rivers = self.rivers_combo.get_selected()
+        # The old single Water setting, kept in step for the log and anything
+        # still reading it.
+        water_mode = 3 if rivers else (2 if lakes else 0)
         style_idx = self.preset_combo.get_selected()
         elev_mode = self.elev_combo.get_selected()
         city_mode = self.cities_combo.get_selected()
@@ -346,7 +386,12 @@ class HydrogenWindow(Gtk.ApplicationWindow):
             world_name=world_name, size=world_size, elevation=elev_mode,
             water=water_mode, preset=style_idx, cities=city_mode,
             towns=town_mode, biomes=weights, mod_paths=active_mod_paths,
-            landform=self.landform_combo.get_selected(),
+            landforms={k: c.get_selected() for k, c in self.landform_combos.items()},
+            lakes=lakes, lake_size=self.lake_size_combo.get_selected(),
+            rivers=rivers, river_width=self.river_width_combo.get_selected(),
+            river_course=self.river_course_combo.get_selected(),
+            highways=self.highways_combo.get_selected(),
+            routes=self.routes_combo.get_selected(),
             town_shape=self.shape_combo.get_selected(),
             streets=self.streets_combo.get_selected(),
             start_biome=self.start_combo.get_selected(),

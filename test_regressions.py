@@ -1215,6 +1215,112 @@ def t_bedrock_floor(tmp):
         assert (n > 0) == expect, f"y_offset {offset}: {n} placed"
 
 
+@test("shores are walkable: no gorge, no wall, a block up out of the water")
+def t_walkable_shores(tmp):
+    # Rivers took the level of the lowest ground on their whole course and
+    # climbed out at 1.5 blocks per block, and lakes dropped two to four
+    # blocks at the edge: a river crossed on foot meant jumping eight blocks
+    # down and finding no way back up the other side.
+    size = 2048
+    _, _, h = mg.generate_heightmap(tmp, size=size, elev_mode=3, seed=[SEED],
+                                    landform={"ranges": 2, "canyons": 3})
+    plan = mg.WaterPlan.from_choices(lakes=2, rivers=3)
+    before = h / 256.0
+    mask, _, levels = mg.carve_water(h, 3, seed=[SEED, 4], plan=plan)
+    wet = levels > 0
+    assert wet.any()
+    hb = h / 256.0
+    # Ring by ring from the water's edge.
+    cur, done = levels.copy(), wet.copy()
+    ring = np.zeros(h.shape, dtype=np.int16)
+    for k in range(1, 13):
+        cur = mg._max3(cur)
+        new = (cur > 0) & ~done
+        done |= new
+        ring[new] = k
+    beside = ring == 1
+    assert (hb[beside] <= cur[beside] + 1.0 + 1e-6).all(), "a shore stands more than a block above its water"
+    assert (hb[beside] >= cur[beside] + 1.0 - 1e-6).all(), "a shore is below its water: it would spill"
+    near = (ring > 0)
+    for a, b in (((slice(1, None), slice(None)), (slice(None, -1), slice(None))),
+                 ((slice(None), slice(1, None)), (slice(None), slice(None, -1)))):
+        both = near[a] & near[b]
+        # Steeper than walking only where the ground already was (a canyon
+        # wall the ramp did not need to touch).
+        step = np.abs(hb[a] - hb[b])[both]
+        was = np.abs(before[a] - before[b])[both]
+        worst = float((step - np.maximum(1.0, was)).max())
+        assert worst <= 0.01, f"water carving made a step {worst:.1f} blocks too steep to walk"
+    # Rivers are wading depth, lakes deepen away from the shore.
+    depth = levels[wet] - hb[wet]
+    assert depth.min() >= 0.99 and np.percentile(depth, 5) <= 3.0, np.percentile(depth, [0, 5])
+
+
+@test("landforms are independent: each on its own, none forced, craters alone")
+def t_landform_mix(tmp):
+    def bake(mix):
+        return mg.generate_heightmap(tmp, size=512, elev_mode=2, detail_size=8192,
+                                     seed=[SEED], landform=mix)[2].astype(np.int32)
+    roll = bake("rolling")
+    assert (bake({}) == roll).all() and (bake({"canyons": 0}) == roll).all(), \
+        "all features None must be the plain rolling hills"
+    ranges = bake({"ranges": 2})
+    changed = (ranges != roll).mean()
+    assert 0.2 < changed < 0.7, f"Some ranges reshaped {changed:.0%} of the map"
+    lots = (bake({"ranges": 3}) != roll).mean()
+    assert lots > changed + 0.15, (changed, lots)
+    # Adding craters leaves the ranges where they were: only the craters
+    # themselves differ.
+    both = bake({"ranges": 2, "craters": 1})
+    assert (both != ranges).mean() < 0.15, "craters moved the ranges"
+    # Craters alone, with no other feature dragged in.
+    craters = bake({"craters": 2})
+    assert 0 < (craters != roll).mean() < 0.3
+
+
+@test("lakes keep their share on any landform, and lake size changes the lakes")
+def t_lake_controls(tmp):
+    # Mesas are dead level over whole tiers, and the lake threshold took
+    # none of a tier it landed on: a mesa map got a tenth of its lakes.
+    _, _, h = mg.generate_heightmap(tmp, size=1024, elev_mode=0, detail_size=8192,
+                                    seed=[SEED], landform={"mesas": 3})
+    m = mg.water_mask_from_height(h, 2, share=0.07)
+    assert m.mean() > 0.06, f"lakes cover {m.mean():.1%} of a mesa map, asked 7%"
+    _, _, h = mg.generate_heightmap(tmp, size=4096, elev_mode=2, seed=[SEED])
+    counts = {}
+    for size_i in (0, 2):
+        plan = mg.WaterPlan.from_choices(lakes=2, lake_size=size_i, rivers=0)
+        mask, _, _ = mg.carve_water(h.copy(), 2, seed=[SEED], plan=plan)
+        counts[size_i] = mg._label_runs(mask[::4, ::4])[1]
+        assert mask.mean() > 0.05
+    assert counts[0] > counts[2] + 3, f"ponds {counts[0]} bodies, big lakes {counts[2]}"
+    none = mg.WaterPlan.from_choices(lakes=0, rivers=0)
+    mask, _, _ = mg.carve_water(h.copy(), 3, plan=none)
+    assert not mask.any()
+
+
+@test("highway network and route controls change the roads")
+def t_road_controls(tmp):
+    import random
+    _, _, h = mg.generate_heightmap(tmp, size=4096, elev_mode=3, seed=[SEED])
+    links, length = {}, {}
+    for net in towns.HIGHWAY_NETWORKS:
+        plan = towns.plan_for_preset(0, 4096, 3, 3)
+        plan.highways = net
+        r = poi_packer.build_road_network(4096, 0, random.Random(SEED), plan=plan,
+                                          height_array=h)
+        links[net] = r.trunk_count
+    assert links["minimal"] < links["default"] <= links["dense"], links
+    assert links["dense"] > links["default"], links
+    for route in ("direct", "winding"):
+        plan = towns.plan_for_preset(0, 4096, 3, 3)
+        plan.routes = route
+        r = poi_packer.build_road_network(4096, 0, random.Random(SEED), plan=plan,
+                                          height_array=h)
+        length[route] = sum(poi_packer._length(l) for l in list(r)[:r.trunk_count])
+    assert length["winding"] > length["direct"] * 1.05, length
+
+
 def main():
     import io, contextlib
     passed = failed = 0

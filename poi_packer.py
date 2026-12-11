@@ -30,6 +30,12 @@ ROUTE_SLOPE_COST = 6.0
 ROUTE_WATER_COST = 30.0
 # Simplification tolerance for the routed path, in cells.
 ROUTE_SIMPLIFY = 1.5
+# Per towns.HIGHWAY_ROUTES: (cost of climbing, cost of the wander noise,
+# simplify tolerance in cells). Direct barely minds hills and is drawn with
+# few vertices; winding minds them a lot and is pushed about by noise.
+ROUTE_STYLES = {"direct": (0.5, 0.0, 4.0),
+                "default": (ROUTE_SLOPE_COST, 0.0, ROUTE_SIMPLIFY),
+                "winding": (14.0, 3.0, 0.75)}
 
 # The terrain under a road is smoothed along its length with this window
 # (blocks) and blended out to this many half-widths either side.
@@ -217,14 +223,19 @@ class _Terrain:
         i = int(np.argmin((dry_x - cx) ** 2 + (dry_z - cz) ** 2))
         return self.to_world(int(dry_x[i]), int(dry_z[i]))
 
-    def route(self, a, b, avoid=None):
+    def route(self, a, b, avoid=None, style="default", wander=None):
         """
         A* from world point a to world point b, 8-connected, paying extra to
         climb and a lot extra to cross water (see build_crossings). Returns a polyline in world coordinates, or
         None if b cannot be reached (an island, or a hub ringed by water).
         avoid, a coarse bool grid like self.water, marks cells the route may
         not cross (other towns); the cells around both ends are always open.
+        style is a ROUTE_STYLES key; wander, a 0..1 noise grid like
+        self.height, is what a winding road is pushed about by.
         """
+        slope_cost, wander_cost, tolerance = ROUTE_STYLES.get(style, ROUTE_STYLES["default"])
+        if wander is None:
+            wander_cost = 0.0
         import heapq
         sa, sb = self.to_cell(*a), self.to_cell(*b)
         if self.water[sa[1], sa[0]] or self.water[sb[1], sb[0]]:
@@ -260,7 +271,9 @@ class _Terrain:
                     ng = g + d * (1.0 + ROUTE_WATER_COST)
                 else:
                     slope = abs(float(h[nz, nx]) - float(hc)) / (d * cell)
-                    ng = g + d * (1.0 + ROUTE_SLOPE_COST * slope)
+                    ng = g + d * (1.0 + slope_cost * slope)
+                if wander_cost:
+                    ng += d * wander_cost * float(wander[nz, nx])
                 nxt = (nx, nz)
                 if ng < best.get(nxt, float("inf")):
                     best[nxt] = ng
@@ -272,7 +285,7 @@ class _Terrain:
         while path[-1] != sa:
             path.append(came[path[-1]])
         path.reverse()
-        pts = _simplify(path, ROUTE_SIMPLIFY)
+        pts = _simplify(path, tolerance)
         line = [self.to_world(cx, cz) for cx, cz in pts]
         # Snap the ends onto the hubs themselves so streets and traders that
         # anchor on the hub meet the road.
@@ -355,13 +368,17 @@ def build_road_network(map_size, style_preset, rng, city_density=2, town_density
             avoid[c0[1]:c1[1] + 1, c0[0]:c1[0] + 1] = True
 
     highways = []
-    for i, j in towns.highway_links(settlements):
+    wander = None
+    if plan.routes == "winding":
+        wander = map_generator._fbm(terrain.n, max(2, terrain.n // 10), 3, 0.5,
+                                    np.random.default_rng(rng.getrandbits(32)))
+    for i, j in towns.highway_links(settlements, plan.highways):
         a = towns.gateway(settlements[i], settlements[j].centre)
         b = towns.gateway(settlements[j], settlements[i].centre)
         # Where a highway comes into town is where vanilla puts the trader.
         settlements[i].gateways.append(a)
         settlements[j].gateways.append(b)
-        line = terrain.route(a, b, avoid=avoid)
+        line = terrain.route(a, b, avoid=avoid, style=plan.routes, wander=wander)
         if line is None:
             highways.extend(terrain.clip_to_land(_polyline([a, b])))
         else:

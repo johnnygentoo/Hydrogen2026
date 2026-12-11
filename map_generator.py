@@ -77,6 +77,7 @@ WATER_BASIN_BLOCKS = 32
 # splat4. Rivers & Lakes used to spend most of its 12% on four straight
 # trenches; the lakes now keep the Lakes share and the rivers add ~2-3%.
 WATER_AREA_SHARE = {1: 0.03, 2: 0.07, 3: 0.07}
+WATER_TIE_SEED = 7
 
 
 def _percentile_thresholds(arr, pcts, max_samples=4_000_000):
@@ -210,7 +211,18 @@ def _fbm(work, feature_cells, octaves, persistence, rng):
 
 # Landforms: what the noise is shaped into before it becomes heights. Rolling
 # is the plain fractal hills every map had; the rest reshape the same field.
+# A map asks for each feature by itself (LandformMix), so ranges can come
+# without canyons and craters without mesas; the single names here are the
+# old one-choice setting, still accepted.
 LANDFORMS = ("rolling", "ranges", "mesas", "canyons", "craters", "mixed")
+LANDFORM_FEATURES = ("ranges", "mesas", "canyons", "craters")
+# Share of the map each region-shaped feature takes, by amount
+# (None, A little, Some, Lots).
+FEATURE_SHARE = (0.0, 0.15, 0.35, 0.65)
+# Craters are scattered, not regional: craters per million blocks, by amount.
+CRATER_DENSITY = (0.0, 0.15, 0.4, 1.0)
+# How far (in 0..1 region-noise units) one landform fades into the next.
+FEATURE_BLEND = 0.05
 MESA_STEPS = 5
 MESA_RISER = 0.22          # share of each step that is cliff, the rest flat top
 CANYON_WIDTH = 0.13        # in ridge-noise units; wider is broader canyons
@@ -219,7 +231,7 @@ CRATERS_PER_MBLOCK = 0.4
 CRATER_RADIUS = (40, 480)
 # Ranges: spacing (blocks) between neighbouring mountain chains.
 RANGE_SPACING = 1400
-# Mixed: region size (blocks) over which one landform gives way to another.
+# Region size (blocks) over which one landform gives way to another.
 MIXED_REGION_BLOCKS = 3000
 
 
@@ -233,7 +245,8 @@ def _norm01(a):
     return ((a - lo) / max(hi - lo, 1e-6)).astype(np.float32)
 
 
-def shape_landform(field, landform, world, feature_cells, octaves, persistence, rng):
+def shape_landform(field, landform, world, feature_cells, octaves, persistence, rng,
+                   craters_per_mblock=CRATERS_PER_MBLOCK):
     """
     Reshapes a 0..1 fractal field (work x work, spanning `world` blocks) into
     a landform, still 0..1:
@@ -242,7 +255,8 @@ def shape_landform(field, landform, world, feature_cells, octaves, persistence, 
       mesas    the hills cut into MESA_STEPS flat-topped tiers with cliffs
       canyons  a high plateau cut by a winding network of narrow canyons
       craters  rolling ground pocked with bowl craters and raised rims
-      mixed    all of the above, region by region
+
+    shape_terrain combines them.
     """
     work = field.shape[0]
     if landform == "rolling":
@@ -268,7 +282,7 @@ def shape_landform(field, landform, world, feature_cells, octaves, persistence, 
         return _norm01(plateau * (1.0 - CANYON_DEPTH * cut))
     if landform == "craters":
         out = field.copy()
-        count = int(max(3, round(CRATERS_PER_MBLOCK * world * world / 1e6)))
+        count = int(max(1, round(craters_per_mblock * world * world / 1e6)))
         scale = work / float(world)
         yy, xx = np.mgrid[0:work, 0:work]
         lo_r, hi_r = CRATER_RADIUS
@@ -286,28 +300,84 @@ def shape_landform(field, landform, world, feature_cells, octaves, persistence, 
             bowl = np.where(d < 1.0, -depth * (1.0 - d * d), 0.0)
             rim = 0.35 * depth * np.exp(-((d - 1.0) / 0.3) ** 2)
             out[z0:z1, x0:x1] += (bowl + rim).astype(np.float32)
-        return _norm01(out)
-    if landform == "mixed":
-        kinds = LANDFORMS[:-1]
-        shaped = [shape_landform(field, k, world, feature_cells, octaves, persistence, rng)
-                  for k in kinds]
-        cells = max(2, round(world / float(MIXED_REGION_BLOCKS)))
-        weights = np.stack([_fbm(work, cells, 2, 0.4, rng) for _ in kinds])
-        weights = np.exp((weights - weights.max(axis=0)) * 12.0)
-        weights /= weights.sum(axis=0)
-        return _norm01(np.einsum("kij,kij->ij", weights, np.stack(shaped)))
+        # Clipped, not renormalised: a crater should not lift or flatten the
+        # rest of the map around it.
+        return np.clip(out, 0.0, 1.0).astype(np.float32)
     raise ValueError(f"unknown landform {landform!r}")
 
 
-def water_mask_from_height(height_array, water_mode, basin_blocks=None):
+def landform_mix(landform):
+    """
+    {feature: amount index} for a landform setting: a dict is taken as it is
+    (missing features are None); one of the LANDFORMS names is the old
+    single choice -- one feature over the whole map, or Mixed, some of
+    everything.
+    """
+    if isinstance(landform, dict):
+        return {k: int(landform.get(k, 0) or 0) for k in LANDFORM_FEATURES}
+    if landform in (None, "rolling"):
+        return {k: 0 for k in LANDFORM_FEATURES}
+    if landform == "mixed":
+        return {k: 2 for k in LANDFORM_FEATURES}
+    if landform in LANDFORM_FEATURES:
+        mix = {k: 0 for k in LANDFORM_FEATURES}
+        mix[landform] = len(FEATURE_SHARE)   # past the last: the whole map
+        return mix
+    raise ValueError(f"unknown landform {landform!r}")
+
+
+def shape_terrain(field, mix, world, feature_cells, octaves, persistence, seed_seq):
+    """
+    Applies each feature of mix ({feature: amount}) to the rolling field,
+    independently: ranges, mesas and canyons each take their share of the
+    map in regions of their own, fading into whatever is around them, and
+    craters are scattered over the result. Each feature draws from its own
+    stream, so turning one on or off leaves the others where they were.
+    """
+    work = field.shape[0]
+    streams = seed_seq.spawn(2 * len(LANDFORM_FEATURES))
+    out = field
+    cells = max(2, round(world / float(MIXED_REGION_BLOCKS)))
+    for i, feat in enumerate(LANDFORM_FEATURES):
+        amount = int(mix.get(feat, 0) or 0)
+        if amount <= 0:
+            continue
+        shape_rng = np.random.default_rng(streams[2 * i])
+        if feat == "craters":
+            density = CRATER_DENSITY[min(amount, len(CRATER_DENSITY) - 1)]
+            out = shape_landform(out, "craters", world, feature_cells, octaves,
+                                 persistence, shape_rng, craters_per_mblock=density)
+            continue
+        shaped = shape_landform(field, feat, world, feature_cells, octaves,
+                                persistence, shape_rng)
+        if amount >= len(FEATURE_SHARE):
+            out = shaped
+            continue
+        share = FEATURE_SHARE[amount]
+        region = _fbm(work, cells, 2, 0.4, np.random.default_rng(streams[2 * i + 1]))
+        cut = float(np.quantile(region[::4, ::4], 1.0 - share))
+        m = _smoothstep(cut - FEATURE_BLEND, cut + FEATURE_BLEND, region)
+        out = (out + m * (shaped - out)).astype(np.float32)
+    return out
+
+
+def water_mask_from_height(height_array, water_mode, basin_blocks=None, share=None,
+                           local_blocks=None):
     """
     Boolean [z, x] mask of terrain low enough to end up underwater.
 
     Used to keep POIs off ground that will flood. Basins are area-averaged before
     thresholding so a single low pixel is not treated as a lake: testing the raw
     heightmap per-pixel marked thousands of one-block puddles.
+
+    local_blocks, if set, measures each basin against the ground within
+    about that many blocks rather than the whole map, so water collects in
+    hollows everywhere -- ponds and tarns -- instead of all in the lowest
+    region.
     """
-    if height_array is None or water_mode <= 0:
+    if share is None:
+        share = WATER_AREA_SHARE.get(water_mode, 0.0)
+    if height_array is None or share <= 0:
         return np.zeros(np.shape(height_array) if height_array is not None else (0, 0),
                         dtype=bool)
     h = height_array.astype(np.float32)
@@ -318,10 +388,21 @@ def water_mask_from_height(height_array, water_mode, basin_blocks=None):
     size = h.shape[0]
     small = max(8, size // (basin_blocks or WATER_BASIN_BLOCKS))
     basin = Image.fromarray(norm, mode="F").resize((small, small), Image.Resampling.BOX)
+    # Mesas and canyon plateaus are dead level over whole regions, and a
+    # threshold landing on one of those levels took none of it: lakes on a
+    # mesa map came out at a tenth of their share. A faint smooth noise,
+    # far below a block, breaks the ties so the share holds on any landform
+    # and the lakes on a level tier have natural outlines.
+    tie = _fbm(small, max(2, small // 8), 3, 0.5, np.random.default_rng(WATER_TIE_SEED))
+    basin = np.asarray(basin, dtype=np.float32) + (tie - 0.5) * 1e-3
+    if local_blocks:
+        coarse = max(2, size // local_blocks)
+        trend = Image.fromarray(basin, mode="F").resize((coarse, coarse), Image.Resampling.BOX)
+        basin = basin - np.asarray(trend.resize((small, small), Image.Resampling.BICUBIC))
+    basin = Image.fromarray(basin, mode="F")
     basin = np.array(basin.resize((size, size), Image.Resampling.BICUBIC))
     # Threshold by AREA, not by a fraction of the height range: the terrain is
     # skewed toward lowland, so "the lowest 15% of the range" was half the map.
-    share = WATER_AREA_SHARE.get(water_mode, 0.0)
     cut = float(_percentile_thresholds(basin, [100.0 * share])[0])
     return basin < cut
 
@@ -355,13 +436,17 @@ LAKE_LABEL_CELL = 4
 # Water depth (blocks) against distance from the shore (blocks). Vanilla's
 # water is deep: sampling splat4 against dtm.raw in Pregen08k01/08k02 gives a
 # median depth of 22 blocks, 9-12 deep one block out from the shore and
-# ~0.3 deeper per block after that, down to 29. The old bowl started at 1.25
-# and stopped at 10, so every lake was a wading pool. This rises a little
-# more gently at the edge, so a player can walk out, and meets vanilla's
-# curve by ~16 blocks out.
-LAKE_DEPTH_KNOTS = ((1, 2.0), (2, 4.0), (4, 7.5), (8, 11.5), (16, 15.5),
+# ~0.3 deeper per block after that, down to 29. Copying that edge made every
+# shore a wall: a swimmer came up against ground two to four blocks over
+# their head and could not climb out. Lakes now shelve -- a block deep at the
+# edge, wading depth for the first few blocks -- and reach vanilla's depth in
+# the middle.
+LAKE_DEPTH_KNOTS = ((1, 1.0), (2, 1.5), (4, 3.0), (8, 7.0), (16, 13.0),
                     (30, 19.5), (45, 22.0))
-LAKE_MIN_DEPTH = LAKE_DEPTH_KNOTS[0][1]
+# Rivers are for crossing: shallow at the banks and a few blocks in the
+# channel, deepening only on the widest.
+RIVER_DEPTH_KNOTS = ((1, 1.0), (3, 2.0), (6, 3.5), (10, 5.0), (16, 6.5))
+LAKE_MIN_DEPTH = min(LAKE_DEPTH_KNOTS[0][1], RIVER_DEPTH_KNOTS[0][1])
 LAKE_MAX_DEPTH = LAKE_DEPTH_KNOTS[-1][1]
 LAKE_EROSION_STEPS = LAKE_DEPTH_KNOTS[-1][0]
 # Flood seeds are laid on a grid across each lake so a large one is filled
@@ -467,9 +552,17 @@ RIVER_GRID = 256
 # Half-width of the water, in blocks, drawn per river.
 RIVER_HALF_WIDTH = (9.0, 15.0)
 # How steeply the banks climb back to the land (blocks up per block out), and
-# how far out a bank may be cut at most.
-RIVER_BANK_SLOPE = 1.5
+# how far out a bank may be cut at most. At 1.5 a bank was a staircase of
+# jumps; one up for two across is a walk.
+RIVER_BANK_SLOPE = 0.5
 RIVER_MAX_BANK = 96
+# A river never runs more than this many blocks below the ground it passes
+# through. Its level is the lowest ground on its course, so one that crossed
+# a ridge cut a gorge through it; where the ground rises further than this
+# the river ends, and goes on past the ridge as a river of its own.
+RIVER_MAX_CUT = 40
+# A stretch shorter than this share of the map's width is not kept.
+RIVER_MIN_RUN = 1.0 / 6
 # The river's surface sits this far below the lowest ground on its course.
 RIVER_FREEBOARD = 2
 # Routing: how much more a cell costs per unit of normalised height (so the
@@ -482,13 +575,64 @@ RIVER_MEANDER = 0.8
 RIVER_JOIN_CELLS = 5
 
 
-def river_count(size):
+def river_count(size, scale=1.0):
     """Rivers per map: 2 on 4096, 4 on 8192, 6 on 12288 and up -- vanilla's
-    rwgmixer.xml asks 3-10 (default 6) of a large world."""
-    return int(min(6, max(2, round(size / 2048))))
+    rwgmixer.xml asks 3-10 (default 6) of a large world -- times scale."""
+    if scale <= 0:
+        return 0
+    return int(max(1, round(scale * min(6, max(2, round(size / 2048))))))
 
 
-def _route_river(coarse, rng, avoid=None):
+# Lakes, rivers and their shapes, as the GUI asks for them.
+LAKE_SHARES = (0.0, 0.03, 0.07, 0.12)          # None, Few, Default, Many
+# Lake size: (basin smoothing, blocks; local reach, blocks or None). Ponds
+# gather in hollows all over the map, big lakes in its lowest regions.
+LAKE_SIZES = ((16, 600), (32, 2000), (64, None))   # Ponds, Mixed sizes, Big lakes
+RIVER_SCALES = (0.0, 0.5, 1.0, 2.0)            # None, Few, Default, Many
+RIVER_WIDTHS = ((3.0, 6.0), (9.0, 15.0), (18.0, 28.0))   # Creeks, Default, Wide
+RIVER_MEANDERS = (0.25, 0.8, 2.5)              # Direct, Winding, Very winding
+
+
+class WaterPlan:
+    """What water a map gets: share of the map under lakes and how big each
+    lake is (basin_blocks: the scale the basins are smoothed at), how many
+    rivers (a multiple of river_count), how wide, how much they wander."""
+
+    def __init__(self, lake_share=0.07, basin_blocks=WATER_BASIN_BLOCKS, rivers=1.0,
+                 river_width=RIVER_HALF_WIDTH, meander=RIVER_MEANDER, local_blocks=None):
+        self.lake_share = float(lake_share)
+        self.basin_blocks = int(basin_blocks)
+        self.local_blocks = local_blocks
+        self.rivers = float(rivers)
+        self.river_width = tuple(river_width)
+        self.meander = float(meander)
+
+    @classmethod
+    def from_mode(cls, water_mode):
+        """The old single Water setting: None, Ponds only, Lakes, Rivers & Lakes."""
+        return cls(lake_share=WATER_AREA_SHARE.get(water_mode, 0.0),
+                   rivers=1.0 if water_mode == 3 else 0.0)
+
+    @classmethod
+    def from_choices(cls, lakes=2, lake_size=1, rivers=2, river_width=1, course=1):
+        """From the GUI's indices into the tables above."""
+        def at(table, i, default):
+            return table[i] if 0 <= i < len(table) else table[default]
+        basin, local = at(LAKE_SIZES, lake_size, 1)
+        return cls(lake_share=at(LAKE_SHARES, lakes, 2),
+                   basin_blocks=basin, local_blocks=local,
+                   rivers=at(RIVER_SCALES, rivers, 2),
+                   river_width=at(RIVER_WIDTHS, river_width, 1),
+                   meander=at(RIVER_MEANDERS, course, 1))
+
+    def __repr__(self):
+        return (f"WaterPlan(lakes={self.lake_share:.0%}, basin={self.basin_blocks}, "
+                f"local={self.local_blocks}, "
+                f"rivers=x{self.rivers:g}, width={self.river_width}, "
+                f"meander={self.meander:g})")
+
+
+def _route_river(coarse, rng, avoid=None, meander=RIVER_MEANDER):
     """
     Cheapest path across `coarse` (normalised heights, n x n) from a point on
     one edge to a point on the opposite edge, where a cell costs more the
@@ -497,7 +641,7 @@ def _route_river(coarse, rng, avoid=None):
     import heapq
     n = coarse.shape[0]
     noise = _fbm(n, max(2, n // 24), 3, 0.5, rng)
-    cost = (1.0 + RIVER_HEIGHT_COST * coarse + RIVER_MEANDER * noise).astype(np.float64)
+    cost = (1.0 + RIVER_HEIGHT_COST * coarse + meander * noise).astype(np.float64)
     # Ends are drawn clear of `avoid` (rivers already laid): a river starting
     # beside another joined it at once and was thrown away, and each wasted
     # route costs most of a second.
@@ -564,12 +708,42 @@ def _band_distance(size, line, max_d):
     from PIL import ImageDraw
     img = Image.new("L", (size, size), 255)
     draw = ImageDraw.Draw(img)
+    ends = (line[0], line[-1])
     for k in range(int(max_d), -1, -1):
         draw.line(line, fill=k, width=2 * k + 1, joint="curve")
-    return np.asarray(img)
+        # Round caps: a river that ends inside the map (where a ridge broke
+        # it) would otherwise stop its banks in a flat wall.
+        for x, z in ends:
+            draw.ellipse((x - k, z - k, x + k, z + k), fill=k)
+    d = np.array(img)
+    # Wide lines meeting at the polyline's joints leave gaps a few pixels
+    # across that only a wider line (or none) reached, so they read as far
+    # from the river and kept their height: pillars and walls standing in
+    # the middle of a bank. Nothing is more than a block further than its
+    # nearest neighbour; that is enforced, tile by tile where it is broken.
+    def fix(a):
+        near = (255 - _max3(255 - a)).astype(np.int16) + 1
+        return (a > near) & (near <= max_d)
+    t = 256
+    for _ in range(8):
+        bad = fix(d)
+        if not bad.any():
+            break
+        zs, xs = np.nonzero(bad)
+        for tz, tx in set(zip((zs // t).tolist(), (xs // t).tolist())):
+            z0, x0 = max(0, tz * t - 16), max(0, tx * t - 16)
+            sub = d[z0:tz * t + t + 16, x0:tx * t + t + 16]
+            for _ in range(64):
+                near = (255 - _max3(255 - sub)).astype(np.int16) + 1
+                over = (sub > near) & (near <= max_d)
+                if not over.any():
+                    break
+                sub[over] = near[over]
+    return d
 
 
-def carve_rivers(height, rng, count=None, lakes=None):
+def carve_rivers(height, rng, count=None, lakes=None, half_width=RIVER_HALF_WIDTH,
+                 meander=RIVER_MEANDER):
     """
     Cuts `count` rivers into height (uint16 [z, x], in place) and returns the
     bool [z, x] mask of river water. Each river's channel is cut below the
@@ -598,10 +772,11 @@ def carve_rivers(height, rng, count=None, lakes=None):
     plans = []
     laid = []          # (col, row) cells of every river laid so far
     joined = np.zeros((n, n), dtype=bool)
+    made = 0
     for _ in range(count * 3):
-        if len(plans) >= count:
+        if made >= count:
             break
-        path = _route_river(norm, rng, joined)
+        path = _route_river(norm, rng, joined, meander)
         if not path:
             continue
         # A river that nears one already laid joins it there, as a
@@ -620,29 +795,55 @@ def carve_rivers(height, rng, count=None, lakes=None):
         cols = np.array([p[0] for p in path])
         rows = np.array([p[1] for p in path])
         course = floor[rows, cols]
-        course = course[np.isfinite(course)]
-        if course.size == 0:
+        dry = np.isfinite(course)
+        if not dry.any():
             continue
-        level = int(course.min()) - RIVER_FREEBOARD
-        if level < LAKE_MIN_LEVEL:
+        # Stretches of the course low enough to hold a river without a
+        # gorge. Cells inside a lake are always fine: the river crosses it.
+        low = ~dry | (course <= float(course[dry].min()) + RIVER_MAX_CUT)
+        runs, i = [], 0
+        while i < len(path):
+            if not low[i]:
+                i += 1
+                continue
+            j = i
+            while j + 1 < len(path) and low[j + 1]:
+                j += 1
+            runs.append((i, j))
+            i = j + 1
+        hw = float(rng.uniform(*half_width)) * max(0.5, scale ** 0.5)
+        kept = False
+        for i, j in runs:
+            if j - i + 1 < max(4, int(n * RIVER_MIN_RUN)):
+                continue
+            seg = path[i:j + 1]
+            sc = course[i:j + 1]
+            sc = sc[np.isfinite(sc)]
+            if sc.size == 0:
+                continue
+            level = int(sc.min()) - RIVER_FREEBOARD
+            if level < LAKE_MIN_LEVEL:
+                continue
+            kept = True
+            laid.extend(seg)
+            pts = _simplify_cells(seg, 1.0)
+            pts = [((x + 0.5) * c, (z + 0.5) * c) for x, z in pts]
+            if len(pts) < 2:
+                continue
+            # Run the ends off the map so the river does not stop at a wall.
+            for end, nxt, cell in ((0, 1, seg[0]), (-1, -2, seg[-1])):
+                if cell[0] in (0, n - 1) or cell[1] in (0, n - 1):
+                    (x0, z0), (x1, z1) = pts[end], pts[nxt]
+                    pts[end] = (x0 - (x1 - x0) * 4, z0 - (z1 - z0) * 4)
+            plans.append((_chaikin(pts, 3), hw, level))
+        if not kept:
             continue
+        made += 1
         mark = np.zeros((n, n), dtype=bool)
-        mark[rows, cols] = True
+        mark[rows[low], cols[low]] = True
         for _ in range(RIVER_JOIN_CELLS):
             mark = _dilate8(mark)
         joined |= mark
-        laid.extend(path)
-        pts = _simplify_cells(path, 1.0)
-        pts = [((x + 0.5) * c, (z + 0.5) * c) for x, z in pts]
-        # Run the ends off the map so the river does not stop at a wall.
-        (x0, z0), (x1, z1) = pts[0], pts[1]
-        pts[0] = (x0 - (x1 - x0) * 4, z0 - (z1 - z0) * 4)
-        ex, ez = path[-1]
-        if ex in (0, n - 1) or ez in (0, n - 1):
-            (x0, z0), (x1, z1) = pts[-1], pts[-2]
-            pts[-1] = (x0 - (x1 - x0) * 4, z0 - (z1 - z0) * 4)
-        hw = float(rng.uniform(*RIVER_HALF_WIDTH)) * max(0.5, scale ** 0.5)
-        plans.append((_chaikin(pts, 3), hw, level))
 
     rivers = np.zeros(height.shape, dtype=bool)
     for line, hw, level in plans:
@@ -652,10 +853,14 @@ def carve_rivers(height, rng, count=None, lakes=None):
             continue
         d = dist[zs, xs].astype(np.float32)
         del dist
-        ground = height[zs, xs]
-        target = np.where(d < hw, level - LAKE_MIN_DEPTH,
+        ground = height[zs, xs].astype(np.float32)
+        target = np.where(d < hw, level - RIVER_DEPTH_KNOTS[0][1],
                           level + 1 + (d - hw) * RIVER_BANK_SLOPE) * 256.0
-        height[zs, xs] = np.minimum(ground, np.clip(target, 0, 65535)).astype(np.uint16)
+        # The outer third of the bank fades back into the land, so a valley
+        # wall higher than the bank reaches is not left as a cliff.
+        keep = np.clip((hw + RIVER_MAX_BANK - d) / (RIVER_MAX_BANK / 3.0), 0.0, 1.0)
+        cut = np.maximum(ground - np.clip(target, 0, 65535), 0.0) * keep
+        height[zs, xs] = (ground - cut).astype(np.uint16)
         wet = d < hw
         rivers[zs[wet], xs[wet]] = True
     return rivers
@@ -733,7 +938,93 @@ def _shore_distance(comp, open_edge):
     return dist
 
 
-def carve_water(height, water_mode, basin_blocks=None, seed=None):
+# Every shore is graded so that wherever a player comes out of the water they
+# can walk up the bank: ground beside water is cut to a block above it, and
+# each ring further out may rise only so far above the ring inside it --
+# SHORE_RAMP_SLOPE for the first SHORE_FULL blocks, then steeper, up to
+# SHORE_MAX_SLOPE (about a canyon wall's own pitch) by SHORE_RAMP. The ramp
+# follows the ground and stops cutting wherever it meets it, so a lake in a
+# canyon gets a beach under its walls rather than a new cliff behind it.
+SHORE_RAMP = 48
+SHORE_FULL = 16
+SHORE_RAMP_SLOPE = 0.6
+SHORE_MAX_SLOPE = 4.0
+
+
+def _max3(a):
+    """3x3 maximum filter."""
+    h = a.copy()
+    np.maximum(h[:, 1:], a[:, :-1], out=h[:, 1:])
+    np.maximum(h[:, :-1], a[:, 1:], out=h[:, :-1])
+    v = h.copy()
+    np.maximum(v[1:], h[:-1], out=v[1:])
+    np.maximum(v[:-1], h[1:], out=v[:-1])
+    return v
+
+
+def _grade_shores(height, levels, reach=SHORE_RAMP, full=SHORE_FULL,
+                  slope=SHORE_RAMP_SLOPE, steepest=SHORE_MAX_SLOPE):
+    """
+    Cuts the land around water (levels, uint8 [z, x], 0 on land) down to a
+    walkable ramp, in place, ring by ring outward from the water. A cell k
+    blocks out is held to its lowest already-graded neighbour plus the
+    ring's slope, and never below a block above the highest water within k
+    blocks, so every cell beside a body of water stays above it: the ramp
+    opens no gap for water to spill through. Only ever lowers ground.
+
+    Works on the rings alone (a few cells wide each), not the whole map.
+    """
+    wet = levels > 0
+    if not wet.any():
+        return
+    rise = [0.0] + [slope if k <= full else
+                    slope + (steepest - slope) * (k - full) / float(reach - full)
+                    for k in range(1, reach + 1)]
+    nz, nx = levels.shape
+    w = nx + 2
+    # Padded by one cell all round, flat; the border counts as done so no
+    # ring ever steps off the map.
+    lev = np.zeros((nz + 2, w), dtype=np.uint8)
+    lev[1:-1, 1:-1] = levels
+    lev = lev.ravel()
+    ramp = np.full(lev.shape, 65535, dtype=np.uint16)
+    done = np.ones((nz + 2, w), dtype=bool)
+    done[1:-1, 1:-1] = wet
+    done = done.ravel()
+    offs = np.array([-w - 1, -w, -w + 1, -1, 1, w - 1, w, w + 1], dtype=np.int64)
+    shore = wet & _dilate8(~wet)
+    zs, xs = np.nonzero(shore)
+    front = (zs + 1).astype(np.int64) * w + (xs + 1)
+    flat_h = height.reshape(-1)
+    for k in range(1, reach + 1):
+        cand = (front[:, None] + offs[None, :]).ravel()
+        cand = np.unique(cand[~done[cand]])
+        if cand.size == 0:
+            break
+        around = cand[:, None] + offs[None, :]
+        level = lev[around].max(axis=1)
+        floor = (level.astype(np.float32) + 1.0) * 256.0
+        if k == 1:
+            cap = floor
+        else:
+            below = ramp[around].min(axis=1).astype(np.float32)
+            cap = np.maximum(floor, below + rise[k] * 256.0)
+        inner = (cand // w - 1) * nx + (cand % w - 1)
+        got = np.minimum(flat_h[inner].astype(np.float32), cap).astype(np.uint16)
+        ramp[cand] = got
+        if k > 1:
+            # Once more against the ring itself: a neighbour on the same ring
+            # may sit lower (a river bank already cut it).
+            side = ramp[around].min(axis=1).astype(np.float32) + rise[k] * 256.0
+            got = np.minimum(got, np.maximum(floor, side)).astype(np.uint16)
+            ramp[cand] = got
+        flat_h[inner] = got
+        lev[cand] = level
+        done[cand] = True
+        front = cand
+
+
+def carve_water(height, water_mode, basin_blocks=None, seed=None, plan=None):
     """
     Turns the basin mask, and on Rivers & Lakes the rivers, into water the
     game will actually fill.
@@ -747,13 +1038,23 @@ def carve_water(height, water_mode, basin_blocks=None, seed=None):
 
     For each connected body of water the surface level is one block below the
     lowest point of its rim, so water cannot spill; the bed is then carved
-    below that level along LAKE_DEPTH_KNOTS, shallow at the shore and deep in
-    the middle.
+    below that level along LAKE_DEPTH_KNOTS (RIVER_DEPTH_KNOTS in a river),
+    shallow at the shore and deep in the middle, and the shore graded so it
+    can be walked out of.
+
+    plan (WaterPlan) says how much water and of what shape; without one it
+    follows water_mode, the old single setting.
     """
-    mask = water_mask_from_height(height, water_mode, basin_blocks)
-    if water_mode == 3:
+    plan = plan or WaterPlan.from_mode(water_mode)
+    mask = water_mask_from_height(height, water_mode, basin_blocks or plan.basin_blocks,
+                                  share=plan.lake_share, local_blocks=plan.local_blocks)
+    lakes = mask.copy() if plan.rivers > 0 else None
+    river = None
+    if plan.rivers > 0:
         rng = np.random.default_rng(seed)
-        mask |= carve_rivers(height, rng, lakes=mask)
+        river = carve_rivers(height, rng, count=river_count(height.shape[0], plan.rivers),
+                             lakes=mask, half_width=plan.river_width, meander=plan.meander)
+        mask |= river
     levels = np.zeros(height.shape, dtype=np.uint8)
     if not mask.any():
         return mask, [], levels
@@ -767,6 +1068,8 @@ def carve_water(height, water_mode, basin_blocks=None, seed=None):
     kept = 0
     knot_d = np.array([k[0] for k in LAKE_DEPTH_KNOTS], dtype=np.float32)
     knot_v = np.array([k[1] for k in LAKE_DEPTH_KNOTS], dtype=np.float32)
+    river_d = np.array([k[0] for k in RIVER_DEPTH_KNOTS], dtype=np.float32)
+    river_v = np.array([k[1] for k in RIVER_DEPTH_KNOTS], dtype=np.float32)
 
     for lab in range(1, count + 1):
         rows, cols = np.nonzero(labels == lab)
@@ -814,6 +1117,11 @@ def carve_water(height, water_mode, basin_blocks=None, seed=None):
         d = dist[cz, cx]
         del open_edge
         depth = np.interp(d, knot_d, knot_v).astype(np.float32)
+        if river is not None:
+            # River channel outside the lakes: shallow enough to wade.
+            in_river = (river[z0:z1, x0:x1][cz, cx] & ~lakes[z0:z1, x0:x1][cz, cx])
+            if in_river.any():
+                depth[in_river] = np.interp(d[in_river], river_d, river_v)
         bed = np.maximum(level - depth, 1.0) * 256.0
         h[cz, cx] = np.minimum(h[cz, cx].astype(np.float32), bed).astype(np.uint16)
         levels[z0:z1, x0:x1][cz, cx] = level
@@ -832,6 +1140,7 @@ def carve_water(height, water_mode, basin_blocks=None, seed=None):
             seeds.append((int(x + x0 - half), int(level), int(z + z0 - half)))
         kept += 1
 
+    _grade_shores(height, levels)
     print(f"[Hydrogen2026] Water: {kept} bodies, {len(seeds)} flood seeds, "
           f"{100.0 * mask.mean():.1f}% of the map.")
     return mask, seeds, levels
@@ -839,6 +1148,7 @@ def carve_water(height, water_mode, basin_blocks=None, seed=None):
 
 def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2,
                        detail_size=None, preview_dir=None, seed=None, landform="rolling"):
+    # landform: a LANDFORMS name or a {feature: amount} mix (landform_mix).
     """
     Generates the 16-bit dtm.raw heightmap: the dry land only. Lakes and
     rivers are cut into it afterwards by carve_water, which needs the
@@ -875,16 +1185,13 @@ def generate_heightmap(world_dir, size=8192, water_mode=0, elev_mode=2,
     # after one layer -- every setting rendered as flat grey static.
     feature_cells = max(2, round(world / float(feature_blocks)))
     field = _fbm(work, feature_cells, octaves, persistence, rng) ** gamma
-    if landform != "rolling":
-        # Its own stream, so Rolling stays the same world it always was for
+    mix = landform_mix(landform)
+    if any(mix.values()):
+        # Their own streams, so Rolling stays the same world it always was for
         # a seed, and a preview at low resolution (where _fbm stops early and
         # draws fewer numbers) still matches the full bake's landforms.
-        try:
-            shape_rng = np.random.default_rng(rng.bit_generator.seed_seq.spawn(1)[0])
-        except AttributeError:
-            shape_rng = np.random.default_rng()
-        field = shape_landform(field, landform, world, feature_cells, octaves,
-                               persistence, shape_rng)
+        field = shape_terrain(field, mix, world, feature_cells, octaves, persistence,
+                              rng.bit_generator.seed_seq)
     raw_noise = (floor + field * (ceiling - floor)).astype(np.float32)
 
     smooth_img = Image.fromarray(raw_noise, mode="F").resize(
