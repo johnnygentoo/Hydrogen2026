@@ -71,7 +71,7 @@ def _parse_library_paths(vdf_text):
         {
             "0"
             {
-                "path"  "/home/kami/.local/share/Steam"
+                "path"  "/home/<user>/.local/share/Steam"
                 "apps"  {  "440"  "32683898869"  ...  }
             }
         }
@@ -223,6 +223,16 @@ def mod_prefab_dirs(game_dir=None):
                 seen.add(prefabs)
                 found.append({"name": f"[Mod] {mod}", "path": prefabs})
     return found
+
+
+def font_files():
+    """The bundled Konso .ttf files: beside the source, or inside a
+    PyInstaller build (sys._MEIPASS)."""
+    here = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    d = os.path.join(here, "fonts")
+    if not os.path.isdir(d):
+        return []
+    return sorted(os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(".ttf"))
 
 
 def describe_environment():

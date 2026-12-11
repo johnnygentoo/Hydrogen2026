@@ -1,3 +1,8 @@
+/* Konso is the project typeface. */
+window {
+    font-family: "Konso", monospace;
+}
+
 window, button, dropdown, box {
     padding: 6px;
 }

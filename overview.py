@@ -12,7 +12,9 @@ import os
 import re
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
+
+import paths
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -133,6 +135,20 @@ def render(out_path, size, biome_rgb=None, water_mask=None, prefabs_xml=None,
     return out_path
 
 
+def _font(size=11):
+    """Konso, the project typeface, if it can be found; PIL's own otherwise."""
+    for f in paths.font_files():
+        if os.path.basename(f).lower() == "konso-regular.ttf":
+            try:
+                return ImageFont.truetype(f, size)
+            except OSError:
+                break
+    try:
+        return ImageFont.truetype("Konso-Regular.ttf", size)
+    except OSError:
+        return ImageFont.load_default()
+
+
 def _legend(draw, px, size, counts, title):
     pad = 8
     lines = [f"{size} x {size} blocks"]
@@ -147,8 +163,9 @@ def _legend(draw, px, size, counts, title):
     w = 8 + max(len(s) for s in lines) * 7
     draw.rectangle([pad, pad, pad + w, pad + h], fill=(12, 12, 16, 190))
     y = pad + 7
+    font = _font()
     for s in lines:
-        draw.text((pad + 8, y), s, fill=(226, 226, 226, 255))
+        draw.text((pad + 8, y), s, fill=(226, 226, 226, 255), font=font)
         y += 13
 
     # Scale bar: the largest round number of blocks that fits in a quarter width.
@@ -166,7 +183,7 @@ def _legend(draw, px, size, counts, title):
     draw.line([(x0, y0 + 6), (x0 + bar, y0 + 6)], fill=(230, 230, 230, 255), width=2)
     for xt in (x0, x0 + bar):
         draw.line([(xt, y0 + 2), (xt, y0 + 10)], fill=(230, 230, 230, 255), width=2)
-    draw.text((x0 + 3, y0 - 6), f"{blocks} blocks", fill=(226, 226, 226, 255))
+    draw.text((x0 + 3, y0 - 6), f"{blocks} blocks", fill=(226, 226, 226, 255), font=_font())
 
 
 def load_poi_db(path):

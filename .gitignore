@@ -3,3 +3,5 @@ __pycache__/
 # Generated artifact: contains machine-specific absolute paths, rebuilt on demand
 poi_db.json
 TestWorld/
+build/
+dist/

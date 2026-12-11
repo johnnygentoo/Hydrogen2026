@@ -1,23 +1,26 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
-PyInstaller spec for the Windows build.
+PyInstaller spec for the release builds (Windows .exe and Linux binary).
 
-Build on Windows with:   pyinstaller hydrogen.spec
-PyInstaller does not cross-compile, so a Windows .exe must be built on Windows.
+Build with:   pyinstaller hydrogen.spec
+PyInstaller does not cross-compile, so each platform builds its own; the
+GitHub Actions release workflow does both.
 """
 import os
 
 block_cipher = None
 
 a = Analysis(
-    ['wizard.py'],
+    ['qt_main.py'],
     pathex=[],
     binaries=[],
     # poi_db.json is deliberately NOT bundled: it stores absolute paths to
-    # whichever machine built it, and is rebuilt on first run anyway.
-    datas=[],
+    # whichever machine built it, and is rebuilt on first run anyway. The
+    # Konso fonts are: they are the app's typeface.
+    datas=[('fonts/*.ttf', 'fonts')],
     hiddenimports=['core', 'paths', 'map_generator', 'poi_packer',
-                   'poi_parser', 'boilerplate'],
+                   'poi_parser', 'boilerplate', 'towns', 'overview',
+                   'worldcheck', 'diagnostics', 'wizard'],
     hookspath=[],
     runtime_hooks=[],
     # GTK front end and test suite are Linux-side only.
@@ -43,7 +46,7 @@ exe = EXE(
     strip=False,
     upx=False,
     runtime_tmpdir=None,
-    console=False,          # no console window; the wizard shows its own log
+    console=False,          # no console window; the app shows its own status
     disable_windowed_traceback=False,
     icon=None,
 )

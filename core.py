@@ -9,6 +9,7 @@ import logging
 import os
 import random
 import shutil
+import sys
 import time
 from dataclasses import dataclass, field, replace
 
@@ -361,8 +362,11 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
     start = time.time()
     warnings = []
     target = settings.resolved_output_dir()
+    # A frozen release unpacks into a temporary folder that is gone after
+    # each run, so its POI cache lives with the other caches.
     poi_db_path = poi_db_path or os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "poi_db.json")
+        paths.cache_dir() if getattr(sys, "frozen", False)
+        else os.path.dirname(os.path.abspath(__file__)), "poi_db.json")
 
     steps = ["Scanning POIs", "Baking heightmap", "Baking biomes",
              "Packing cities", "Baking splat maps", "Writing world files",
