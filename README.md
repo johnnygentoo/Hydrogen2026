@@ -23,7 +23,8 @@ Get the latest from the
 
 - **Windows:** `Hydrogen2026-windows.exe`. Double-click it. Nothing to
   install — no Python, no command line. It finds your game automatically.
-- **Linux:** `Hydrogen2026-linux`. `chmod +x` it and run it.
+- **Linux:** `Hydrogen2026-x86_64.AppImage`. `chmod +x` it and run it. It
+  needs no install and works on most distributions.
 
 Releases are built by GitHub Actions (`.github/workflows/release.yml`) for
 every `v*` tag pushed.
@@ -69,6 +70,9 @@ Worlds are written to:
 
 ## Settings
 
+- **Seed** — leave it empty for a new map every time. The seed used is shown
+  when a map is done; the same seed with the same settings and POI folders
+  makes the same map again. Numbers or words.
 - **World size** — 4096 to 16384. A 16384 map takes about 90 seconds and 6.5 GB
   of RAM.
 - **Elevation** — Flat through Extreme; 8 to 224 blocks of relief, calibrated so Default sits at vanilla's ~50-block lowlands with mountains as the exception rather than the rule.

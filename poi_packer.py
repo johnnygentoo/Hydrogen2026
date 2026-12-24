@@ -869,7 +869,8 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
                 city_density=2, town_density=2, wilderness_pois=None,
                 road_sink=None, height_array=None, plan=None, water_levels=None,
                 start_zone=None, spawn_wanted=None, trader_sink=None,
-                biome_array=None, start_biome="forest", warnings=None):
+                biome_array=None, start_biome="forest", warnings=None,
+                max_counts=None):
     """
     Lays out the settlements, fills them with buildings, scatters the
     wilderness, and writes prefabs.xml.
@@ -909,6 +910,10 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
     biome_array is the [z, x] RGB biome map (south row first, any resolution)
     plan.traders.by_biome reads; without it traders ignore biome. warnings, if
     given, is a list that receives anything the player should be told.
+
+    max_counts, {part of a prefab name: most allowed on the map}, are the
+    game's own limits on one-off buildings (core.game_max_counts). Traders
+    are not held to it: plan.traders says how many there are.
     """
     start = time.time()
     rng = random.Random(seed)
@@ -941,6 +946,12 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
         traders = picked if (picked or not tplan.names) else traders
     if tplan.count == "none":
         traders = []
+    limits = {}
+    for p in regular:
+        caps = [n for part, n in (max_counts or {}).items() if part in p["name"].lower()]
+        if caps:
+            limits[p["name"]] = min(caps)
+    limited_placed = {}
     uses = {}
     trader_names = {p["name"] for p in traders}
     trader_at = []
@@ -1045,6 +1056,8 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
     def try_place(poi, x, z, rot, spacing=None):
         x, z = int(x), int(z)
         fx, fz = footprint(poi, rot)
+        if poi["name"] in limits and limited_placed.get(poi["name"], 0) >= limits[poi["name"]]:
+            return False
         trader = poi["name"] in trader_names
         if trader:
             gap = tplan.spacing if spacing is None else spacing
@@ -1061,6 +1074,8 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
             return False
         grid.place(x, z, fx, fz)
         placed.append((poi["name"], x, z, rot, fx, fz))
+        if poi["name"] in limits:
+            limited_placed[poi["name"]] = limited_placed.get(poi["name"], 0) + 1
         if trader:
             trader_at.append((x + fx / 2, z + fz / 2))
             uses[poi["name"]] = uses.get(poi["name"], 0) + 1
@@ -1167,7 +1182,7 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
         budget = None if target_pois is None else target_pois - len(placed)
         if budget is not None and budget <= 0:
             break
-        pools = towns.district_pools(regular, st.kind, uses, plan.tags)
+        pools = towns.district_pools(regular, st.kind, uses, plan.tags, limits)
         towns.fill_settlement(rng, st, pools, try_place, traders=trader_pool, budget=budget,
                               trader_plan=tplan)
     in_town = len(placed)

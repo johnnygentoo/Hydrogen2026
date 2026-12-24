@@ -11,6 +11,8 @@ import random
 import shutil
 import sys
 import time
+import xml.etree.ElementTree as ET
+import zlib
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -153,6 +155,19 @@ class BakeResult:
     seed: int = None
 
 
+def done_message(result, most=5):
+    """What a window says when a bake is finished: the counts, the seed that
+    makes the same map again, and every warning in full."""
+    lines = [f"Done. {result.poi_count:,} POIs in {result.elapsed:.0f}s "
+             f"-> {result.world_dir}"]
+    if result.seed is not None:
+        lines.append(f"Seed: {result.seed}")
+    lines += [f"\u26a0 {w}" for w in result.warnings[:most]]
+    if len(result.warnings) > most:
+        lines.append(f"\u26a0 and {len(result.warnings) - most} more, in {diagnostics.log_path()}")
+    return "\n".join(lines)
+
+
 class BakeCancelled(Exception):
     pass
 
@@ -204,6 +219,18 @@ def validate(settings):
 # A ceiling on town buildings, only so a runaway plan cannot write a world
 # the game chokes on. A 16384 Mega-City at full density comes to ~47000.
 MAX_POIS = 60000
+
+
+def parse_seed(text):
+    """The seed typed into a window: None for an empty box (a new map every
+    time), a number as it is, and anything else turned into a number that is
+    the same every time."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    if text.isascii() and text.isdigit() and len(text) <= 18:
+        return int(text)
+    return zlib.crc32(text.encode("utf-8"))
 
 
 def resolve_seed(settings):
@@ -273,6 +300,25 @@ def town_plan(settings):
         near_spawn=bool(settings.trader_near_spawn),
         by_biome=bool(settings.trader_by_biome))
     return plan
+
+
+def game_max_counts(mod_paths):
+    """{part of a prefab name: most the game allows on one map}, from the
+    rwgmixer.xml beside any Prefabs folder that has one."""
+    counts = {}
+    for d in mod_paths or []:
+        path = os.path.join(os.path.dirname(os.path.expanduser(d).rstrip("/\\")),
+                            "Config", "rwgmixer.xml")
+        if not os.path.isfile(path):
+            continue
+        try:
+            for rule in ET.parse(path).getroot().iter("prefab_spawn_adjust"):
+                part, most = rule.get("partial_name"), rule.get("max_count")
+                if part and most:
+                    counts[part.lower()] = int(most)
+        except (ET.ParseError, OSError, ValueError) as exc:
+            log.warning("could not read building limits from %s: %s", path, exc)
+    return counts
 
 
 def find_traders(mod_paths):
@@ -364,6 +410,11 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
 
     start = time.time()
     warnings = []
+
+    def warn(message):
+        warnings.append(message)
+        log.warning("%s", message)
+
     target = settings.resolved_output_dir()
     # A frozen release unpacks into a temporary folder that is gone after
     # each run, so its POI cache lives with the other caches.
@@ -473,10 +524,9 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
             plan=plan, start_zone=None if zone is None else _coarse(zone),
             spawn_wanted=boilerplate.spawn_count(settings.size), trader_sink=trader_at,
             biome_array=biome_rgb, start_biome=zone_biome or start_biome,
-            warnings=trader_warnings)
+            warnings=trader_warnings, max_counts=game_max_counts(settings.mod_paths))
         for w in trader_warnings:
-            log.warning("%s", w)
-        warnings.extend(trader_warnings)
+            warn(w)
         # A causeway may have been built over a flood seed.
         half = settings.size // 2
         water_seeds = [s for s in water_seeds if water[s[2] + half, s[0] + half]]
@@ -546,12 +596,12 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
 
     capacity = estimate_poi_capacity(settings)
     if placed < min(resolve_target(settings), capacity) * 0.6:
-        warnings.append(
+        warn(
             f"Only {placed} POIs were placed of the ~{capacity} these settlements "
             f"hold on open ground; the terrain (water, steep slopes) took the "
             f"rest. Flatter terrain or less water leaves more room for towns.")
     if float(water.mean()) > 0.35:
-        warnings.append(
+        warn(
             f"Water covers {100 * water.mean():.0f}% of the map, which leaves "
             f"less room for towns. Lower the Water Bodies setting for more land.")
 

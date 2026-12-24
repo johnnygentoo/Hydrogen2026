@@ -741,15 +741,18 @@ class Pool:
     fit: frontage (size_x) no wider than the space left along the street,
     depth (size_z) no deeper than the lot. Wider buildings are preferred so a
     row fills with few gaps, and each use of a building makes it less likely,
-    so a big town is not forty copies of the same house.
+    so a big town is not forty copies of the same house. limits, {name: most
+    allowed on the map}, takes a building out once it has been used that often.
     """
 
-    def __init__(self, pois, uses):
+    def __init__(self, pois, uses, limits=None):
         self.pois = list(pois)
         self.sx = np.array([p["size_x"] for p in self.pois], dtype=np.int32)
         self.sz = np.array([p["size_z"] for p in self.pois], dtype=np.int32)
         self.names = [p["name"] for p in self.pois]
         self.uses = uses
+        self.limited = [(i, limits[n]) for i, n in enumerate(self.names)
+                        if limits and n in limits]
 
     def __len__(self):
         return len(self.pois)
@@ -757,7 +760,11 @@ class Pool:
     def pick(self, rng, max_along, max_depth):
         if not self.pois:
             return None
-        idx = np.flatnonzero((self.sx <= max_along) & (self.sz <= max_depth))
+        fit = (self.sx <= max_along) & (self.sz <= max_depth)
+        for i, most in self.limited:
+            if self.uses.get(self.names[i], 0) >= most:
+                fit[i] = False
+        idx = np.flatnonzero(fit)
         if idx.size == 0:
             return None
         w = self.sx[idx].astype(np.float64)
@@ -831,7 +838,7 @@ class Districts(list):
     rural = None
 
 
-def district_pools(pois, kind, uses, tags=None):
+def district_pools(pois, kind, uses, tags=None, limits=None):
     """One Pool per district of a kind, each falling back to the broader
     pool when the tag filter leaves it empty, and the outskirts' rural
     pool."""
@@ -845,12 +852,12 @@ def district_pools(pois, kind, uses, tags=None):
     out = Districts()
     for outer, wanted in kind.districts:
         members = [p for p in town if carries(p, wanted)] or town
-        out.append((outer, Pool(members, uses)))
+        out.append((outer, Pool(members, uses, limits)))
     rural = [p for p in town if carries(p, OUTSKIRT_TAGS)]
     big = [p for p in rural if min(p["size_x"], p["size_z"]) >= OUTSKIRT_MIN_EDGE]
     if len(big) >= 8:
         rural = big
-    out.rural = Pool(rural, uses) if rural else out[-1][1]
+    out.rural = Pool(rural, uses, limits) if rural else out[-1][1]
     return out
 
 

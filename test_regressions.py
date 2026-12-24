@@ -1098,6 +1098,43 @@ def t_trader_controls(tmp):
     assert len(more) > len(base), "roadside traders added nothing"
 
 
+@test("one-off buildings keep to the game's limit, in towns and wilderness")
+def t_max_counts(tmp):
+    import core
+    os.makedirs(os.path.join(tmp, "Data", "Config"))
+    os.makedirs(os.path.join(tmp, "Data", "Prefabs"))
+    with open(os.path.join(tmp, "Data", "Config", "rwgmixer.xml"), "w") as f:
+        f.write('<rwgmixer><prefab_spawn_adjust partial_name="Wedding" max_count="1"/>'
+                '<prefab_spawn_adjust partial_name="gas" min_count="5"/></rwgmixer>')
+    rules = core.game_max_counts([os.path.join(tmp, "Data", "Prefabs")])
+    assert rules == {"wedding": 1}, rules
+    db = os.path.join(tmp, "db.json")
+    with open(db, "w") as f:
+        json.dump([{"name": n, "path": "", "size_x": 30, "size_y": 10, "size_z": 30,
+                    "y_offset": 0, "tags": ["rural", "wilderness", "residential"]}
+                   for n in ("wedding_01", "house_01")], f)
+    for wild in (0, 200):
+        out = poi_packer.pack_cities(tmp, map_size=4096, poi_db_path=db, seed=4,
+                                     wilderness_pois=wild, max_counts=rules)
+        text = open(out).read()
+        assert text.count('"wedding_01"') == 1, (wild, text.count('"wedding_01"'))
+        assert text.count('"house_01"') > 50
+
+
+@test("seed box: empty is random, numbers stay, words always give the same number")
+def t_seed_and_message(tmp):
+    import core
+    assert core.parse_seed("") is None and core.parse_seed("  ") is None
+    assert core.parse_seed(" 1774301975 ") == 1774301975 and core.parse_seed("0") == 0
+    assert core.parse_seed("Diovania") == core.parse_seed("Diovania") >= 0
+    assert core.parse_seed("Diovania") != core.parse_seed("diovania")
+    assert core.parse_seed("-5") >= 0 and core.parse_seed("9" * 40) >= 0
+    r = core.BakeResult("w", "", "", "", "", 5, 5, 1.0, warnings=[f"warn {i}" for i in range(7)],
+                        seed=42)
+    msg = core.done_message(r)
+    assert "Seed: 42" in msg and "warn 4" in msg and "warn 5" not in msg and "2 more" in msg, msg
+
+
 @test("each trader stands in its own biome, and every chosen one is on the map")
 def t_trader_biomes(tmp):
     # The quest chain runs Rekt, Jen, Bob, Hugh, Joel, a biome each. Traders

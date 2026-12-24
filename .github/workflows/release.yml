@@ -1,4 +1,4 @@
-# Builds the app for Windows and Linux with PyInstaller and, for a v* tag,
+# Builds the app with PyInstaller, a Windows .exe and a Linux AppImage, and, for a v* tag,
 # publishes both to a GitHub release. PyInstaller cannot cross-compile, so
 # each platform builds on its own runner. Run it by hand (Actions tab) to get
 # the builds as artifacts without a release.
@@ -24,8 +24,8 @@ jobs:
           # The oldest supported Ubuntu, so the binary's glibc is old enough
           # to run on most distributions.
           - os: ubuntu-22.04
-            built: dist/Hydrogen2026
-            asset: Hydrogen2026-linux
+            built: dist/Hydrogen2026-x86_64.AppImage
+            asset: Hydrogen2026-x86_64.AppImage
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -45,9 +45,15 @@ jobs:
         run: python -c "import sys; from PyQt6.QtWidgets import QApplication; import qt_main; app = QApplication(sys.argv); w = qt_main.HydrogenWindow(); print('ok', w.settings().size)"
       - name: Build
         run: python -m PyInstaller --noconfirm hydrogen.spec
+      - name: Package the AppImage (Linux)
+        if: runner.os == 'Linux'
+        run: packaging/appimage.sh
       - name: Name the build
         shell: bash
-        run: mv "${{ matrix.built }}" "dist/${{ matrix.asset }}"
+        run: |
+          if [ "${{ matrix.built }}" != "dist/${{ matrix.asset }}" ]; then
+            mv "${{ matrix.built }}" "dist/${{ matrix.asset }}"
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset }}

@@ -84,6 +84,15 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         name_box.append(name_label)
         name_box.append(self.world_name_entry)
         left_box.append(name_box)
+
+        seed_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        seed_box.append(Gtk.Label(label="Seed", halign=Gtk.Align.START))
+        self.seed_entry = Gtk.Entry()
+        self.seed_entry.set_placeholder_text("Empty: a new map every time")
+        self.seed_entry.set_tooltip_text("The same seed with the same settings and POI folders "
+                                         "makes the same map. Numbers or words.")
+        seed_box.append(self.seed_entry)
+        left_box.append(seed_box)
         
         # The Flavorful Presets (Cascades generation style without touching sliders)
         preset_opts = ["Standard Generation", "Morioh (Suburban Paradise)", "Mega-City One (Judge Dredd)", "Chicago (Grid Block)", "Wasteland Nightmare"]
@@ -263,6 +272,7 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         self.status_label = Gtk.Label(label="Ready to generate.")
         self.status_label.add_css_class("dim-label")
         self.status_label.set_wrap(True)
+        self.status_label.set_selectable(True)      # so the seed can be copied
         right_box.append(self.status_label)
         
         paned.set_end_child(right_box)
@@ -390,7 +400,7 @@ class HydrogenWindow(Gtk.ApplicationWindow):
             return
 
         settings = core.BakeSettings(
-            world_name=world_name, size=world_size, elevation=elev_mode,
+            world_name=world_name, seed=core.parse_seed(self.seed_entry.get_text()), size=world_size, elevation=elev_mode,
             water=water_mode, preset=style_idx, cities=city_mode,
             towns=town_mode, biomes=weights, mod_paths=active_mod_paths,
             landforms={k: c.get_selected() for k, c in self.landform_combos.items()},
@@ -500,11 +510,7 @@ class HydrogenWindow(Gtk.ApplicationWindow):
                 pic._placeholder.set_visible(False)
 
         self.stack.set_visible_child_name("overview")
-        msg = (f"Done. {result.poi_count:,} POIs in {result.elapsed:.0f}s "
-               f"-> {result.world_dir}")
-        if result.warnings:
-            msg += f"  ({len(result.warnings)} warning(s), see log)"
-        self.status_label.set_label(msg)
+        self.status_label.set_label(core.done_message(result))
         button.set_sensitive(True)
         return False
 

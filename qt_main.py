@@ -7,7 +7,6 @@ map previews in tabs on the right, one Generate button. Qt rather than GTK
 because Qt ships cleanly in a Windows .exe. All of the work is core.bake().
 """
 import os
-import random
 import sys
 
 from PyQt6.QtCore import Qt
@@ -126,6 +125,12 @@ class HydrogenWindow(QMainWindow):
         self.col.addWidget(QLabel("World Name"))
         self.world_name = QLineEdit("Hydrogen_World_01")
         self.col.addWidget(self.world_name)
+        self.col.addWidget(QLabel("Seed"))
+        self.seed = QLineEdit()
+        self.seed.setPlaceholderText("Empty: a new map every time")
+        self.seed.setToolTip("The same seed with the same settings and POI folders makes "
+                             "the same map. Numbers or words.")
+        self.col.addWidget(self.seed)
 
         # The game folder, found from Steam's own records; on a machine where
         # it is not, Browse points the POI list at it.
@@ -241,6 +246,9 @@ class HydrogenWindow(QMainWindow):
         self.status = QLabel("Ready to generate.")
         self.status.setObjectName("dim")
         self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        # So the seed can be copied.
+        self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         bottom.addWidget(self.status, 1)
         self.open_btn = QPushButton("Open World Folder")
         self.open_btn.setVisible(False)
@@ -366,6 +374,7 @@ class HydrogenWindow(QMainWindow):
         ticked = [n for n, c in self.trader_checks.items() if c.isChecked()]
         return core.BakeSettings(
             world_name=self.world_name.text().strip(),
+            seed=core.parse_seed(self.seed.text()),
             size=core.WORLD_SIZES[self.size.currentIndex()],
             elevation=self.elevation.currentIndex(),
             # The old single Water setting, kept in step for the log.
@@ -434,11 +443,7 @@ class HydrogenWindow(QMainWindow):
             if path and os.path.exists(path):
                 self.pics[key].set_file(path)
         self.tabs.setCurrentIndex(0)
-        msg = (f"Done. {result.poi_count:,} POIs in {result.elapsed:.0f}s "
-               f"-> {result.world_dir}")
-        if result.warnings:
-            msg += f"  ({len(result.warnings)} warning(s), see log)"
-        self.status.setText(msg)
+        self.status.setText(core.done_message(result))
         self.open_btn.setVisible(True)
         self.gen_btn.setEnabled(True)
 
