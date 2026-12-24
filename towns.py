@@ -62,6 +62,14 @@ TILES_PER_EXTRA_TRADER = 50
 TRADER_BLOCK_TRIES = 12
 TRADER_COUNTS = ("none", "fewer", "vanilla", "more")
 TRADER_PLACES = ("gateway", "centre", "mixed")
+# The game's trader progression, in quest order: each tier's "Opening Trade
+# Routes" quest (quests.xml tier2..5_nexttrader) sends the player on to the
+# next trader by name, and rwgmixer.xml ties each to one biome. All 92 traders
+# in Pregen06k01-08k02 stand in the biome given here.
+TRADER_HOMES = (("trader_rekt", "forest"), ("trader_jen", "burnt_forest"),
+                ("trader_bob", "desert"), ("trader_hugh", "snow"),
+                ("trader_joel", "wasteland"))
+BIOME_TIERS = tuple(b for _, b in TRADER_HOMES)
 # "More": one extra trader per this many tiles instead, and villages too.
 TILES_PER_EXTRA_TRADER_MORE = 20
 
@@ -164,6 +172,8 @@ class TraderPlan:
     roadside:  lone traders along highways between towns, per million blocks
     names:     the trader prefabs allowed (None: all of them)
     near_spawn: make sure players start within reach of a trader
+    by_biome:  each trader stands in its own biome (TRADER_HOMES), so the
+               game's trader quests lead from one biome to the next
     """
     count: str = "vanilla"
     placement: str = "gateway"
@@ -171,6 +181,7 @@ class TraderPlan:
     roadside: float = 0.0
     names: tuple = None
     near_spawn: bool = True
+    by_biome: bool = True
 
     def wants(self, settlement):
         kind = settlement.kind
@@ -756,6 +767,64 @@ class Pool:
         return self.pois[int(idx[min(k, idx.size - 1)])]
 
 
+def trader_biomes(names, present):
+    """
+    Which of the trader prefabs `names` may stand in each biome of `present`:
+    {biome: set of names}.
+
+    A trader belongs to its own biome. If that biome is not on the map it
+    moves to the nearest tier that is, the easier one on a tie, so the quest
+    chain can still reach it. A biome left with no trader takes the ones
+    nearest it in tier. Traders the game does not know (from mods) may stand
+    anywhere.
+    """
+    present = [b for b in BIOME_TIERS if b in present]
+    homes = dict(TRADER_HOMES)
+    known = {n: BIOME_TIERS.index(homes[n.lower()]) for n in names if n.lower() in homes}
+    extra = {n for n in names if n not in known}
+    out = {b: set() for b in present}
+    if not present:
+        return out
+    tier = {b: BIOME_TIERS.index(b) for b in present}
+    for n, t in known.items():
+        out[min(present, key=lambda b: (abs(tier[b] - t), tier[b]))].add(n)
+    for b in present:
+        if not out[b] and known:
+            gap = min(abs(t - tier[b]) for t in known.values())
+            out[b] = {n for n, t in known.items() if abs(t - tier[b]) == gap}
+        out[b] |= extra
+    return out
+
+
+class TraderPool(Pool):
+    """
+    The traders to choose from. biome_at(x, z) names the biome at a point (or
+    None) and allowed is trader_biomes()'s map; without them any trader may
+    stand anywhere. The least used of those that fit is picked, so the
+    traders share a biome evenly.
+    """
+
+    def __init__(self, pois, uses, biome_at=None, allowed=None):
+        super().__init__(pois, uses)
+        self.biome_at = biome_at
+        self.allowed = allowed
+
+    def fits_biome(self, name, x, z):
+        if self.allowed is None:
+            return True
+        names = self.allowed.get(self.biome_at(x, z))
+        return names is None or name in names
+
+    def pick(self, rng, max_along, max_depth, at=None):
+        fit = [p for p in self.pois
+               if p["size_x"] <= max_along and p["size_z"] <= max_depth
+               and (at is None or self.fits_biome(p["name"], *at))]
+        if not fit:
+            return None
+        least = min(self.uses.get(p["name"], 0) for p in fit)
+        return rng.choice([p for p in fit if self.uses.get(p["name"], 0) == least])
+
+
 class Districts(list):
     """(outer radius, Pool) per district, centre outwards, plus .rural: the
     Pool the outskirts draw from."""
@@ -850,7 +919,7 @@ def fill_settlement(rng, settlement, pools, place, rules=None, traders=None, bud
                 if not np.isfinite(dist[n]):
                     break
                 b = blocks[int(n)]
-                poi = traders.pick(rng, b.x1 - b.x0, b.z1 - b.z0)
+                poi = traders.pick(rng, b.x1 - b.x0, b.z1 - b.z0, at=mids[int(n)])
                 if poi is None:
                     continue
                 # The corner nearest the gateway is where the highway's last

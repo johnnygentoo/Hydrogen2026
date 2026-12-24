@@ -115,6 +115,8 @@ class BakeSettings:
     # Trader prefab names allowed; None for all.
     trader_names: list = None
     trader_near_spawn: bool = True
+    # Each trader in its own biome, as the game's quest chain expects.
+    trader_by_biome: bool = True
     start_biome: int = 0          # index into BIOME_KEYS
     mod_paths: list = field(default_factory=list)
     # None means "fill whatever the road network can hold". A constant 1500 was
@@ -268,7 +270,8 @@ def town_plan(settings):
         spacing=_pick(TRADER_SPACINGS, settings.trader_spacing),
         roadside=_pick(ROADSIDE_PER_MBLOCK, settings.roadside_traders),
         names=tuple(settings.trader_names) if settings.trader_names is not None else None,
-        near_spawn=bool(settings.trader_near_spawn))
+        near_spawn=bool(settings.trader_near_spawn),
+        by_biome=bool(settings.trader_by_biome))
     return plan
 
 
@@ -393,6 +396,10 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
              settings.towns, settings.town_shape, settings.streets, settings.traders,
              settings.trader_place, settings.trader_spacing, settings.roadside_traders,
              seed)
+    log.info("bake trader names=%s by_biome=%s near_spawn=%s start=%s",
+             "all" if settings.trader_names is None else ",".join(settings.trader_names),
+             settings.trader_by_biome, settings.trader_near_spawn,
+             _pick(BIOME_KEYS, settings.start_biome))
     log.info("bake landforms=%s water=%r roads=%s/%s", landform(settings),
              water_plan(settings), _pick(towns.HIGHWAY_NETWORKS, settings.highways, 1),
              _pick(towns.HIGHWAY_ROUTES, settings.routes, 1))
@@ -453,7 +460,8 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
     trader_at = []
     plan = town_plan(settings)
     start_biome = _pick(BIOME_KEYS, settings.start_biome)
-    zone, _ = boilerplate.spawn_zone(biome_rgb, start_biome)
+    zone, zone_biome = boilerplate.spawn_zone(biome_rgb, start_biome)
+    trader_warnings = []
     with diagnostics.stage("pack-cities", size=settings.size,
                            preset=settings.preset, pois=len(pois)):
         prefabs = poi_packer.pack_cities(
@@ -463,7 +471,12 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
             city_density=settings.cities, town_density=settings.towns,
             road_sink=roads, height_array=height, water_levels=water_levels,
             plan=plan, start_zone=None if zone is None else _coarse(zone),
-            spawn_wanted=boilerplate.spawn_count(settings.size), trader_sink=trader_at)
+            spawn_wanted=boilerplate.spawn_count(settings.size), trader_sink=trader_at,
+            biome_array=biome_rgb, start_biome=zone_biome or start_biome,
+            warnings=trader_warnings)
+        for w in trader_warnings:
+            log.warning("%s", w)
+        warnings.extend(trader_warnings)
         # A causeway may have been built over a flood seed.
         half = settings.size // 2
         water_seeds = [s for s in water_seeds if water[s[2] + half, s[0] + half]]

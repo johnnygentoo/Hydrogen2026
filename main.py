@@ -144,6 +144,12 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         self.trader_place_combo = self.add_dropdown(left_box, "Trader Placement", core.TRADER_PLACE_LABELS, 0)
         self.trader_spacing_combo = self.add_dropdown(left_box, "Trader Spacing", core.TRADER_SPACING_LABELS, 0)
         self.roadside_combo = self.add_dropdown(left_box, "Roadside Traders", core.ROADSIDE_LABELS, 0)
+        self.trader_biomes_check = Gtk.CheckButton(label="Match traders to biomes (quest order)")
+        self.trader_biomes_check.set_tooltip_text(
+            "Rekt forest, Jen burnt forest, Bob desert, Hugh snow, Joel wasteland.\n"
+            "Off: any trader anywhere, which breaks the trader quest order.")
+        self.trader_biomes_check.set_active(True)
+        left_box.append(self.trader_biomes_check)
         which = Gtk.Label(label="Which Traders", halign=Gtk.Align.START)
         left_box.append(which)
         # Filled from the checked POI folders, and refilled when they change.
@@ -152,6 +158,7 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         self.trader_list_box.set_max_children_per_line(3)
         left_box.append(self.trader_list_box)
         self.trader_checks = {}
+        self.trader_ticks = {}      # remembered while a trader's folder is off
         self.traders_combo.connect("notify::selected", self._trader_sensitivity)
         
         biome_title = Gtk.Label(label="Biome Distribution")
@@ -273,7 +280,7 @@ class HydrogenWindow(Gtk.ApplicationWindow):
     def refresh_traders(self):
         """One checkbox per trader building in the checked POI folders,
         keeping whatever was unticked before."""
-        was = {n: c.get_active() for n, c in self.trader_checks.items()}
+        self.trader_ticks.update({n: c.get_active() for n, c in self.trader_checks.items()})
         child = self.trader_list_box.get_first_child()
         while child is not None:
             nxt = child.get_next_sibling()
@@ -290,7 +297,7 @@ class HydrogenWindow(Gtk.ApplicationWindow):
             label = name[7:].capitalize() if name.lower().startswith("trader_") else name
             check = Gtk.CheckButton(label=label)
             check.set_tooltip_text(name)
-            check.set_active(was.get(name, True))
+            check.set_active(self.trader_ticks.get(name, True))
             self.trader_checks[name] = check
             self.trader_list_box.append(check)
         self._trader_sensitivity()
@@ -304,7 +311,7 @@ class HydrogenWindow(Gtk.ApplicationWindow):
     def _trader_sensitivity(self, *_):
         on = self.traders_combo.get_selected() > 0
         for w in (self.trader_place_combo, self.trader_spacing_combo,
-                  self.roadside_combo, self.trader_list_box):
+                  self.roadside_combo, self.trader_biomes_check, self.trader_list_box):
             w.set_sensitive(on)
 
     def on_add_mod_folder_clicked(self, button):
@@ -396,6 +403,7 @@ class HydrogenWindow(Gtk.ApplicationWindow):
             streets=self.streets_combo.get_selected(),
             start_biome=self.start_combo.get_selected(),
             trader_near_spawn=self.near_trader_check.get_active(),
+            trader_by_biome=self.trader_biomes_check.get_active(),
             traders=self.traders_combo.get_selected(),
             trader_place=self.trader_place_combo.get_selected(),
             trader_spacing=self.trader_spacing_combo.get_selected(),
@@ -410,6 +418,38 @@ class HydrogenWindow(Gtk.ApplicationWindow):
             button.set_sensitive(True)
             return
 
+        if os.path.isdir(target_dir) and os.listdir(target_dir):
+            self.confirm_replace(settings, button)
+            return
+        self.start_bake(settings, button)
+
+    def confirm_replace(self, settings, button):
+        """Asks before baking over a world that is already there. Closing the
+        dialog or pressing Escape keeps the world."""
+        dialog = Gtk.AlertDialog()
+        dialog.set_message("Replace world?")
+        dialog.set_detail(f"A world called {settings.world_name} already exists. Replace it?")
+        dialog.set_buttons(["Cancel", "Replace"])
+        dialog.set_cancel_button(0)
+        dialog.set_default_button(0)
+
+        def answered(dlg, result):
+            try:
+                choice = dlg.choose_finish(result)
+            except GLib.Error:
+                choice = 0
+            if choice == 1:
+                self.start_bake(settings, button)
+            else:
+                self.status_label.set_label(f"Kept {settings.world_name}. Nothing was generated.")
+                button.set_sensitive(True)
+
+        self.status_label.set_label(f"{settings.world_name} already exists.")
+        dialog.choose(self, None, answered)
+
+    def start_bake(self, settings, button):
+        target_dir = settings.resolved_output_dir()
+        self.status_label.set_label(f"Generating {settings.world_name}...")
         self.progress.set_visible(True)
         self.progress.set_fraction(0.0)
         self.progress.set_text("Starting...")

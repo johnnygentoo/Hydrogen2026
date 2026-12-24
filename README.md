@@ -156,7 +156,7 @@ outwards). Mixed picks for each town separately. Chicago keeps its grid.
 **Traders** get their own page: how many (None, Fewer, Vanilla, More), where
 they stand (gateway as vanilla, centre, or mixed), a minimum spacing, lone
 roadside traders on the highways between towns, which trader buildings may
-appear, and whether a trader must be within reach of the start area (vanilla:
+appear, whether each stands in its own biome, and whether a trader must be within reach of the start area (vanilla:
 every spawnpoint within ~940 blocks of one). If no town is close enough, a
 trader is added beside the nearest highway in the forest.
 

@@ -178,12 +178,19 @@ class HydrogenWindow(QMainWindow):
         self.trader_place = self.dropdown("Trader Placement", core.TRADER_PLACE_LABELS, 0)
         self.trader_spacing = self.dropdown("Trader Spacing", core.TRADER_SPACING_LABELS, 0)
         self.roadside = self.dropdown("Roadside Traders", core.ROADSIDE_LABELS, 0)
+        self.trader_biomes = QCheckBox("Match traders to biomes (quest order)")
+        self.trader_biomes.setToolTip(
+            "Rekt forest, Jen burnt forest, Bob desert, Hugh snow, Joel wasteland.\n"
+            "Off: any trader anywhere, which breaks the trader quest order.")
+        self.trader_biomes.setChecked(True)
+        self.col.addWidget(self.trader_biomes)
         self.col.addWidget(QLabel("Which Traders"))
         self.trader_box = QWidget()
         self.trader_grid = QGridLayout(self.trader_box)
         self.trader_grid.setContentsMargins(0, 0, 0, 0)
         self.col.addWidget(self.trader_box)
         self.trader_checks = {}
+        self.trader_ticks = {}      # remembered while a trader's folder is off
         self.traders.currentIndexChanged.connect(self._trader_sensitivity)
 
         self.title("Biome Distribution")
@@ -299,7 +306,7 @@ class HydrogenWindow(QMainWindow):
     def refresh_traders(self):
         """One checkbox per trader building in the checked POI folders,
         keeping whatever was unticked before."""
-        was = {n: c.isChecked() for n, c in self.trader_checks.items()}
+        self.trader_ticks.update({n: c.isChecked() for n, c in self.trader_checks.items()})
         while self.trader_grid.count():
             w = self.trader_grid.takeAt(0).widget()
             if w is not None:
@@ -315,7 +322,7 @@ class HydrogenWindow(QMainWindow):
             label = name[7:].capitalize() if name.lower().startswith("trader_") else name
             check = QCheckBox(label)
             check.setToolTip(name)
-            check.setChecked(was.get(name, True))
+            check.setChecked(self.trader_ticks.get(name, True))
             self.trader_checks[name] = check
             self.trader_grid.addWidget(check, i // 3, i % 3)
         self._trader_sensitivity()
@@ -328,7 +335,8 @@ class HydrogenWindow(QMainWindow):
 
     def _trader_sensitivity(self, *_):
         on = self.traders.currentIndex() > 0
-        for w in (self.trader_place, self.trader_spacing, self.roadside, self.trader_box):
+        for w in (self.trader_place, self.trader_spacing, self.roadside,
+                  self.trader_biomes, self.trader_box):
             w.setEnabled(on)
 
     def on_game_browse(self):
@@ -374,6 +382,7 @@ class HydrogenWindow(QMainWindow):
             town_shape=self.shape.currentIndex(), streets=self.streets.currentIndex(),
             start_biome=self.start.currentIndex(),
             trader_near_spawn=self.near_trader.isChecked(),
+            trader_by_biome=self.trader_biomes.isChecked(),
             traders=self.traders.currentIndex(),
             trader_place=self.trader_place.currentIndex(),
             trader_spacing=self.trader_spacing.currentIndex(),

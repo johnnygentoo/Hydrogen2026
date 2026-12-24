@@ -418,6 +418,11 @@ STARTER_TRADERS_MAX = 6
 # and how near a highway it must be to stand beside it instead.
 LONE_SEARCH = 240
 LONE_ROAD_SNAP = 400
+# A biome covering less of the map than this is not somewhere to send a
+# trader, and how many spots to try for a trader no town had room for.
+TRADER_BIOME_MIN_SHARE = 0.01
+CHAIN_ROAD_TRIES = 60
+CHAIN_OPEN_TRIES = 60
 
 
 def build_crossings(height, water_mask, water_levels, roads):
@@ -863,7 +868,8 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
                 target_pois=None, water_mask=None, seed=None,
                 city_density=2, town_density=2, wilderness_pois=None,
                 road_sink=None, height_array=None, plan=None, water_levels=None,
-                start_zone=None, spawn_wanted=None, trader_sink=None):
+                start_zone=None, spawn_wanted=None, trader_sink=None,
+                biome_array=None, start_biome="forest", warnings=None):
     """
     Lays out the settlements, fills them with buildings, scatters the
     wilderness, and writes prefabs.xml.
@@ -896,7 +902,13 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
     start_zone, a bool [z, x] map (any resolution) of where players may
     start, and spawn_wanted, how many spawnpoints, let plan.traders.near_spawn
     add traders until enough of the start zone is within reach of one.
-    trader_sink, if given, receives every trader's centre (x, z).
+    trader_sink, if given, receives the centre (x, z) of every trader players
+    may start near: all of them, or with plan.traders.by_biome those standing
+    in start_biome, whenever there are any.
+
+    biome_array is the [z, x] RGB biome map (south row first, any resolution)
+    plan.traders.by_biome reads; without it traders ignore biome. warnings, if
+    given, is a list that receives anything the player should be told.
     """
     start = time.time()
     rng = random.Random(seed)
@@ -930,9 +942,34 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
     if tplan.count == "none":
         traders = []
     uses = {}
-    trader_pool = towns.Pool(traders, uses)
     trader_names = {p["name"] for p in traders}
     trader_at = []
+
+    biome_grid, trader_allowed = None, None
+    if biome_array is not None and tplan.by_biome and traders:
+        rgb = np.asarray(biome_array)
+        biome_grid = np.full(rgb.shape[:2], -1, dtype=np.int8)
+        for i, b in enumerate(towns.BIOME_TIERS):
+            colour = np.array(map_generator.BIOME_COLORS[b], dtype=rgb.dtype)
+            biome_grid[(rgb == colour).all(axis=2)] = i
+        present = {b for i, b in enumerate(towns.BIOME_TIERS)
+                   if (biome_grid == i).mean() > TRADER_BIOME_MIN_SHARE}
+        trader_allowed = towns.trader_biomes(trader_names, present)
+        # A patch of a biome too small to count follows the same rules.
+        for b in towns.BIOME_TIERS:
+            if b not in trader_allowed and present:
+                near = min(present, key=lambda p: (
+                    abs(towns.BIOME_TIERS.index(p) - towns.BIOME_TIERS.index(b)),
+                    towns.BIOME_TIERS.index(p)))
+                trader_allowed[b] = trader_allowed[near]
+
+    def biome_at(x, z):
+        n, m = biome_grid.shape
+        i = biome_grid[min(n - 1, max(0, int((z + map_size / 2) * n / map_size))),
+                       min(m - 1, max(0, int((x + map_size / 2) * m / map_size)))]
+        return towns.BIOME_TIERS[i] if i >= 0 else None
+
+    trader_pool = towns.TraderPool(traders, uses, biome_at, trader_allowed)
 
     if wilderness_pois is None:
         wilderness_pois = int(plan.wilderness * (map_size ** 2) / 1e6)
@@ -1012,6 +1049,8 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
         if trader:
             gap = tplan.spacing if spacing is None else spacing
             mx, mz = x + fx / 2, z + fz / 2
+            if not trader_pool.fits_biome(poi["name"], mx, mz):
+                return False
             if gap and any(math.hypot(mx - tx, mz - tz) < gap for tx, tz in trader_at):
                 return False
         if not grid.can_place(x - c, z - c, fx + 2 * c, fz + 2 * c):
@@ -1024,6 +1063,7 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
         placed.append((poi["name"], x, z, rot, fx, fz))
         if trader:
             trader_at.append((x + fx / 2, z + fz / 2))
+            uses[poi["name"]] = uses.get(poi["name"], 0) + 1
         return True
 
     highways = [roads[i] for i in range(roads.trunk_count)]
@@ -1046,13 +1086,14 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
                     best, best_d = ((px, pz), (dx / norm, dz / norm), roads.half_width(i)), d
         return best
 
-    def place_lone_trader(x, z, spacing=None, road=True):
+    def place_lone_trader(x, z, spacing=None, road=True, poi=None):
         """A trader on its own near (x, z): beside the nearest highway, its
         front to the road, when one passes close; otherwise on open ground
-        nearby. Returns True if one went down."""
+        nearby. poi asks for one trader in particular. Returns True if one
+        went down."""
         if not len(trader_pool):
             return False
-        poi = trader_pool.pick(rng, 999, 999)
+        poi = poi or trader_pool.pick(rng, 999, 999, at=(x, z))
         if poi is None:
             return False
         hw = nearest_highway(x, z, LONE_ROAD_SNAP) if road else None
@@ -1084,8 +1125,41 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
             if abs(cx) > half - 96 or abs(cz) > half - 96:
                 continue
             if try_place(poi, cx - fx / 2, cz - fz / 2, rot, spacing):
-                trader_pool.uses[poi["name"]] = trader_pool.uses.get(poi["name"], 0) + 1
                 return True
+        return False
+
+    def highway_points():
+        spots = []
+        for line in highways:
+            for (ax, az), (bx, bz) in zip(line, line[1:]):
+                n = max(1, int(math.hypot(bx - ax, bz - az) // ROADSIDE_STEP))
+                spots += [(ax + (bx - ax) * k / n, az + (bz - az) * k / n) for k in range(n)]
+        rng.shuffle(spots)
+        return spots
+
+    def place_chain_trader(poi):
+        """Stands one particular trader somewhere on the map: in the biome it
+        belongs to, or if nothing there will take it, the next nearest tier.
+        Beside a highway if possible, else in open country."""
+        home = [b for b in towns.BIOME_TIERS if poi["name"] in trader_allowed.get(b, ())]
+        own = towns.BIOME_TIERS.index(dict(towns.TRADER_HOMES)[poi["name"].lower()])
+        order = sorted(present, key=lambda b: (
+            b not in home, abs(towns.BIOME_TIERS.index(b) - own), towns.BIOME_TIERS.index(b)))
+        roadside_spots = highway_points()
+        for b in order:
+            trader_allowed[b] = trader_allowed[b] | {poi["name"]}
+            on_road = [s for s in roadside_spots if biome_at(*s) == b][:CHAIN_ROAD_TRIES]
+            if any(place_lone_trader(x, z, poi=poi) for x, z in on_road):
+                return True
+            iz, ix = np.nonzero(biome_grid == towns.BIOME_TIERS.index(b))
+            for _ in range(CHAIN_OPEN_TRIES if len(iz) else 0):
+                k = rng.randrange(len(iz))
+                x = (ix[k] + 0.5) * map_size / biome_grid.shape[1] - half
+                z = (iz[k] + 0.5) * map_size / biome_grid.shape[0] - half
+                if place_lone_trader(float(x), float(z), road=False, poi=poi):
+                    return True
+            if b not in home:
+                trader_allowed[b] = trader_allowed[b] - {poi["name"]}
         return False
 
     # --- Towns: every settlement, largest first ---
@@ -1099,16 +1173,19 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
     in_town = len(placed)
     town_traders = len(trader_at)
 
+    # --- The quest chain: every chosen trader stands somewhere ---
+    chain = 0
+    if trader_allowed:
+        homes = dict(towns.TRADER_HOMES)
+        for poi in sorted(traders, key=lambda p: p["name"].lower()):
+            if poi["name"].lower() in homes and not uses.get(poi["name"]):
+                chain += place_chain_trader(poi)
+
     # --- Roadside traders: alone on the highways between towns ---
     roadside = 0
     want_roadside = int(round(tplan.roadside * map_size * map_size / 1e6))
     if want_roadside and highways and len(trader_pool):
-        spots = []
-        for line in highways:
-            for (ax, az), (bx, bz) in zip(line, line[1:]):
-                n = max(1, int(math.hypot(bx - ax, bz - az) // ROADSIDE_STEP))
-                spots += [(ax + (bx - ax) * k / n, az + (bz - az) * k / n) for k in range(n)]
-        rng.shuffle(spots)
+        spots = highway_points()
         clear = [(st.centre, st.radius * st.outskirt_scale + ROADSIDE_TOWN_CLEARANCE)
                  for st in settlements]
         for x, z in spots:
@@ -1123,6 +1200,13 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
                 roadside += 1
 
     # --- Starter traders: within reach of where players spawn ---
+    def start_traders():
+        """The traders a new player is sent to: the first quest looks for one
+        in the start biome only."""
+        if not trader_allowed:
+            return trader_at
+        return [t for t in trader_at if biome_at(*t) == start_biome]
+
     starters = 0
     if tplan.near_spawn and start_zone is not None and len(trader_pool):
         zone = np.asarray(start_zone, dtype=bool)
@@ -1141,8 +1225,8 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
         for _ in range(STARTER_TRADERS_MAX * 3):
             if starters >= STARTER_TRADERS_MAX:
                 break
-            if trader_at:
-                t = np.asarray(trader_at)
+            if start_traders():
+                t = np.asarray(start_traders())
                 d = np.full(zone.shape, np.inf, dtype=np.float32)
                 for tx, tz in t:
                     np.minimum(d, np.hypot(gx - tx, gz - tz), out=d)
@@ -1168,15 +1252,28 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
                 if not inner.any():
                     break
     if trader_sink is not None:
-        trader_sink.extend(trader_at)
-    print(f"[Hydrogen2026] Traders: {town_traders} in towns, {roadside} by the roadside, "
+        trader_sink.extend(start_traders() or trader_at)
+    if trader_allowed and warnings is not None:
+        missing = [n for n, _ in towns.TRADER_HOMES
+                   if n not in {k.lower() for k, v in uses.items() if v}]
+        if missing:
+            warnings.append(
+                "The trader quest chain is incomplete: "
+                + ", ".join(n[7:].capitalize() for n in missing)
+                + (" is" if len(missing) == 1 else " are")
+                + " not on this map.")
+        if "forest" not in present:
+            warnings.append("This map has no forest, and the game's first quest "
+                            "only looks for a trader there.")
+    print(f"[Hydrogen2026] Traders: {town_traders} in towns, {chain} added to "
+          f"complete the quest chain, {roadside} by the roadside, "
           f"{starters} added near the start area.")
 
     # --- Wilderness pass ---
     # Town lots alone leave a dead ring around every map: measured p95 radial
     # spread was 0.72 against 0.98 in Pregen08k01 and New-York-Undead-III,
     # both of which carry POIs right out to the edge.
-    wilderness = [p for p in valid
+    wilderness = [p for p in regular
                   if any(t in p.get("tags", []) for t in WILDERNESS_TAGS)]
     if not wilderness:
         wilderness = regular

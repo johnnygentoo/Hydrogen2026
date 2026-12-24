@@ -1098,6 +1098,59 @@ def t_trader_controls(tmp):
     assert len(more) > len(base), "roadside traders added nothing"
 
 
+@test("each trader stands in its own biome, and every chosen one is on the map")
+def t_trader_biomes(tmp):
+    # The quest chain runs Rekt, Jen, Bob, Hugh, Joel, a biome each. Traders
+    # used to be drawn with no regard to biome: TheFlats had 8 Hughs in forest.
+    tb = towns.trader_biomes
+    every = {n for n, _ in towns.TRADER_HOMES}
+    assert tb(every, towns.BIOME_TIERS) == {b: {n} for n, b in towns.TRADER_HOMES}
+    # Unticked: the nearest ticked ones fill in. No such biome: nearest tier.
+    assert tb(every - {"trader_bob"}, towns.BIOME_TIERS)["desert"] == {"trader_jen", "trader_hugh"}
+    assert tb(every, {"forest", "burnt_forest", "desert", "wasteland"})["desert"] == \
+        {"trader_bob", "trader_hugh"}
+
+    _, _, h0 = mg.generate_heightmap(tmp, size=4096, water_mode=0, elev_mode=0, seed=SEED)
+    bands = np.zeros((512, 512, 3), dtype=np.uint8)
+    for i, b in enumerate(towns.BIOME_TIERS):
+        bands[:, i * 512 // 5:(i + 1) * 512 // 5] = mg.BIOME_COLORS[b]
+
+    def where(biomes, **tp):
+        p = towns.plan_for_preset(0, 4096)
+        p.traders = towns.TraderPlan(**tp)
+        warn = []
+        out = poi_packer.pack_cities(tmp, map_size=4096, poi_db_path=DB, seed=4, plan=p,
+                                     height_array=h0.copy(), wilderness_pois=0,
+                                     biome_array=biomes, warnings=warn)
+        got = []
+        for n, x, z in re.findall(r'name="(trader_[a-z]+)" position="(-?\d+),\d+,(-?\d+)"',
+                                  open(out).read()):
+            px = biomes[(int(z) + 30 + 2048) // 8, (int(x) + 30 + 2048) // 8]
+            got.append((n, next(b for b in towns.BIOME_TIERS
+                                if (px == mg.BIOME_COLORS[b]).all())))
+        return got, warn
+    homes = dict(towns.TRADER_HOMES)
+    for count in ("fewer", "vanilla", "more"):
+        got, warn = where(bands, count=count, roadside=0.2)
+        assert {n for n, _ in got} == every and not warn, (count, got, warn)
+        assert all(homes[n] == b for n, b in got), (count, got)
+    got, warn = where(bands, names=tuple(every - {"trader_bob"}))
+    assert {n for n, _ in got} == every - {"trader_bob"}, got
+    assert all(homes[n] == b or b == "desert" for n, b in got), got
+    assert any("Bob" in w for w in warn), warn
+    # Snow missing: Hugh is still on the map, in the desert.
+    no_snow = bands.copy()
+    no_snow[(bands == mg.BIOME_COLORS["snow"]).all(axis=2)] = mg.BIOME_COLORS["wasteland"]
+    got, warn = where(no_snow)
+    assert {n for n, _ in got} == every and not warn, (got, warn)
+    assert {b for n, b in got if n == "trader_hugh"} == {"desert"}, got
+    # The switch turns all of it off, but the traders still share evenly.
+    got, _ = where(bands, by_biome=False, count="more")
+    assert any(homes[n] != b for n, b in got), got
+    n = [sum(1 for g, _ in got if g == t) for t in every]
+    assert max(n) - min(n) <= 1, got
+
+
 @test("players start within reach of a trader; one is added if no town is near")
 def t_starter_trader(tmp):
     _, _, h = mg.generate_heightmap(tmp, size=4096, water_mode=0, elev_mode=0, seed=SEED)
