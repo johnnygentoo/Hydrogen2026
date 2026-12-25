@@ -1,7 +1,7 @@
 @echo off
 REM ---------------------------------------------------------------------------
-REM  Builds Hydrogen2026.exe. Run this ON WINDOWS -- PyInstaller cannot make a
-REM  Windows executable from Linux.
+REM  Builds Hydrogen2026.exe. Run this ON WINDOWS. On Linux, use
+REM  packaging/windows.sh, which does the same under Wine.
 REM
 REM  You need Python 3.10 or newer from python.org. During install, tick
 REM  "Add python.exe to PATH".

@@ -31,7 +31,7 @@ every `v*` tag pushed.
 
 ## Building it yourself
 
-**Windows** (PyInstaller cannot build a Windows program from Linux):
+**Windows** (or, on Linux with Wine, run `packaging/windows.sh`):
 
 1. Install Python 3.10 or newer from <https://www.python.org/downloads/>.
    During setup, tick **"Add python.exe to PATH"**.
@@ -46,6 +46,8 @@ pip install -r requirements.txt
 python3 qt_main.py    # the app
 make install          # installs a 'hydrogen' launcher and a .desktop entry (GTK window)
 make test             # regression tests
+packaging/appimage.sh # the AppImage, after 'pyinstaller hydrogen.spec'
+packaging/windows.sh  # the Windows .exe, under Wine
 ```
 
 Requires `numpy`, `Pillow` and PyQt6; PyGObject/GTK4 for `main.py`.

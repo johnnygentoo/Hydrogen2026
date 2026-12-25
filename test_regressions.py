@@ -1121,6 +1121,23 @@ def t_max_counts(tmp):
         assert text.count('"house_01"') > 50
 
 
+@test("the building list does not depend on the order the disk lists files in")
+def t_scan_order(tmp):
+    import poi_parser
+    for n in ("b_house", "A_barn", "c_shed"):
+        with open(os.path.join(tmp, n + ".xml"), "w") as f:
+            f.write('<prefab><property name="PrefabSize" value="20, 9, 20"/></prefab>')
+    real, seen = os.walk, []
+    try:
+        for flip in (False, True):
+            os.walk = lambda d: ((r, ds, sorted(fs, reverse=flip)) for r, ds, fs in real(d))
+            seen.append([p["name"] for p in poi_parser.build_poi_database(
+                [tmp], os.path.join(tmp, "db.json"))])
+    finally:
+        os.walk = real
+    assert seen[0] == seen[1] == ["A_barn", "b_house", "c_shed"], seen
+
+
 @test("seed box: empty is random, numbers stay, words always give the same number")
 def t_seed_and_message(tmp):
     import core

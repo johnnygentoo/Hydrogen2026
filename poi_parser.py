@@ -146,6 +146,11 @@ def build_poi_database(directories, output_file="poi_db.json"):
                 else:
                     all_pois.append(result)
 
+    # A folder lists its files in whatever order the disk likes, and the packer
+    # draws from this list: unsorted, one seed built different towns on
+    # different machines.
+    all_pois.sort(key=lambda p: (p["name"].lower(), p["name"], p["path"]))
+
     logging.info(f"Scanned {scanned} XMLs -> {len(all_pois)} placeable POIs.")
     for reason, n in sorted(rejected.items(), key=lambda kv: -kv[1]):
         logging.info(f"    excluded {n:5d}  ({reason})")
