@@ -138,6 +138,12 @@ class HydrogenWindow(Gtk.ApplicationWindow):
         self.streets_combo = self.add_dropdown(left_box, "Street Layout", core.STREET_LABELS, 0)
         self.highways_combo = self.add_dropdown(left_box, "Highway Network", core.HIGHWAY_LABELS, 1)
         self.routes_combo = self.add_dropdown(left_box, "Highway Routes", core.ROUTE_LABELS, 1)
+        self.poi_biomes_check = Gtk.CheckButton(label="Match buildings to biomes")
+        self.poi_biomes_check.set_tooltip_text(
+            "Burnt rubble stays in the burnt forest, craters in the wasteland, as in the game.\n"
+            "Off: any building in any biome.")
+        self.poi_biomes_check.set_active(True)
+        left_box.append(self.poi_biomes_check)
 
         start_title = Gtk.Label(label="Start Position & Traders")
         start_title.add_css_class("title-2")
@@ -411,6 +417,7 @@ class HydrogenWindow(Gtk.ApplicationWindow):
             routes=self.routes_combo.get_selected(),
             town_shape=self.shape_combo.get_selected(),
             streets=self.streets_combo.get_selected(),
+            pois_by_biome=self.poi_biomes_check.get_active(),
             start_biome=self.start_combo.get_selected(),
             trader_near_spawn=self.near_trader_check.get_active(),
             trader_by_biome=self.trader_biomes_check.get_active(),

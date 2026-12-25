@@ -159,6 +159,10 @@ long (strung along the highway to the next town), star or sprawling outlines;
 organic, strict-grid or old-town streets (tight blocks at the centre widening
 outwards). Mixed picks for each town separately. Chicago keeps its grid.
 
+**Match buildings to biomes** (on by default) keeps the buildings the game
+ties to a biome in it: burnt rubble in the burnt forest, craters in the
+wasteland. Off, any building may stand anywhere.
+
 **Traders** get their own page: how many (None, Fewer, Vanilla, More), where
 they stand (gateway as vanilla, centre, or mixed), a minimum spacing, lone
 roadside traders on the highways between towns, which trader buildings may

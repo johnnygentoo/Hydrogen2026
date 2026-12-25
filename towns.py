@@ -743,9 +743,10 @@ class Pool:
     row fills with few gaps, and each use of a building makes it less likely,
     so a big town is not forty copies of the same house. limits, {name: most
     allowed on the map}, takes a building out once it has been used that often.
+    biomes, a BiomeRules, keeps those tied to a biome out of the others.
     """
 
-    def __init__(self, pois, uses, limits=None):
+    def __init__(self, pois, uses, limits=None, biomes=None):
         self.pois = list(pois)
         self.sx = np.array([p["size_x"] for p in self.pois], dtype=np.int32)
         self.sz = np.array([p["size_z"] for p in self.pois], dtype=np.int32)
@@ -753,17 +754,25 @@ class Pool:
         self.uses = uses
         self.limited = [(i, limits[n]) for i, n in enumerate(self.names)
                         if limits and n in limits]
+        self.biomes = biomes
+        self.at_home = {} if biomes is None else {
+            b: np.array([biomes.allows(n, b) for n in self.names], dtype=bool)
+            for b in BIOME_TIERS}
 
     def __len__(self):
         return len(self.pois)
 
-    def pick(self, rng, max_along, max_depth):
+    def pick(self, rng, max_along, max_depth, at=None):
         if not self.pois:
             return None
         fit = (self.sx <= max_along) & (self.sz <= max_depth)
         for i, most in self.limited:
             if self.uses.get(self.names[i], 0) >= most:
                 fit[i] = False
+        if at is not None and self.at_home:
+            home = self.at_home.get(self.biomes.biome_at(*at))
+            if home is not None:
+                fit &= home
         idx = np.flatnonzero(fit)
         if idx.size == 0:
             return None
@@ -803,6 +812,22 @@ def trader_biomes(names, present):
     return out
 
 
+class BiomeRules:
+    """Which buildings the game ties to a biome: ties is {prefab name: the
+    biomes it may stand in}, biome_at(x, z) names the biome at a point or
+    None. A building with no tie, or ground of no known biome, is free."""
+
+    def __init__(self, ties, biome_at):
+        self.ties = ties
+        self.biome_at = biome_at
+
+    def allows(self, name, biome):
+        return biome is None or name not in self.ties or biome in self.ties[name]
+
+    def allows_at(self, name, x, z):
+        return name not in self.ties or self.allows(name, self.biome_at(x, z))
+
+
 class TraderPool(Pool):
     """
     The traders to choose from. biome_at(x, z) names the biome at a point (or
@@ -838,7 +863,7 @@ class Districts(list):
     rural = None
 
 
-def district_pools(pois, kind, uses, tags=None, limits=None):
+def district_pools(pois, kind, uses, tags=None, limits=None, biomes=None):
     """One Pool per district of a kind, each falling back to the broader
     pool when the tag filter leaves it empty, and the outskirts' rural
     pool."""
@@ -852,12 +877,12 @@ def district_pools(pois, kind, uses, tags=None, limits=None):
     out = Districts()
     for outer, wanted in kind.districts:
         members = [p for p in town if carries(p, wanted)] or town
-        out.append((outer, Pool(members, uses, limits)))
+        out.append((outer, Pool(members, uses, limits, biomes)))
     rural = [p for p in town if carries(p, OUTSKIRT_TAGS)]
     big = [p for p in rural if min(p["size_x"], p["size_z"]) >= OUTSKIRT_MIN_EDGE]
     if len(big) >= 8:
         rural = big
-    out.rural = Pool(rural, uses, limits) if rural else out[-1][1]
+    out.rural = Pool(rural, uses, limits, biomes) if rural else out[-1][1]
     return out
 
 
@@ -966,9 +991,9 @@ def fill_settlement(rng, settlement, pools, place, rules=None, traders=None, bud
         for side, rot, start, end, depth in sides:
             cursor = start
             while cursor < end - 8 and room():
-                pool = _district(pools, settlement, *(
-                    (cursor, b.z0) if side in "sn" else (b.x0, cursor)), block=b)
-                poi = pool.pick(rng, end - cursor, depth)
+                at = (cursor, b.z0) if side in "sn" else (b.x0, cursor)
+                pool = _district(pools, settlement, *at, block=b)
+                poi = pool.pick(rng, end - cursor, depth, at=at)
                 if poi is None:
                     cursor += 4
                     continue
@@ -1010,7 +1035,7 @@ def _fill_interior(rng, settlement, pools, place, b, keep, room):
             # size_x runs along x for rotations 0/2 and along z for 1/3.
             along, deep = (span_x, span_z) if rot % 2 == 0 else (span_z, span_x)
             pool = _district(pools, settlement, x, z, block=b)
-            poi = pool.pick(rng, along, deep)
+            poi = pool.pick(rng, along, deep, at=(x, z))
             if poi is None or rng.random() > keep:
                 continue
             if place(poi, x, z, rot):

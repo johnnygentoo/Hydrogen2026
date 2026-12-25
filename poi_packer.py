@@ -870,7 +870,7 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
                 road_sink=None, height_array=None, plan=None, water_levels=None,
                 start_zone=None, spawn_wanted=None, trader_sink=None,
                 biome_array=None, start_biome="forest", warnings=None,
-                max_counts=None):
+                max_counts=None, biome_ties=None):
     """
     Lays out the settlements, fills them with buildings, scatters the
     wilderness, and writes prefabs.xml.
@@ -914,6 +914,10 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
     max_counts, {part of a prefab name: most allowed on the map}, are the
     game's own limits on one-off buildings (core.game_max_counts). Traders
     are not held to it: plan.traders says how many there are.
+
+    biome_ties, {part of a prefab name: biomes it may stand in}, are the
+    game's own rules on which buildings belong where (core.game_biome_ties),
+    read against biome_array. Traders follow plan.traders.by_biome instead.
     """
     start = time.time()
     rng = random.Random(seed)
@@ -957,12 +961,13 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
     trader_at = []
 
     biome_grid, trader_allowed = None, None
-    if biome_array is not None and tplan.by_biome and traders:
+    if biome_array is not None:
         rgb = np.asarray(biome_array)
         biome_grid = np.full(rgb.shape[:2], -1, dtype=np.int8)
         for i, b in enumerate(towns.BIOME_TIERS):
             colour = np.array(map_generator.BIOME_COLORS[b], dtype=rgb.dtype)
             biome_grid[(rgb == colour).all(axis=2)] = i
+    if biome_grid is not None and tplan.by_biome and traders:
         present = {b for i, b in enumerate(towns.BIOME_TIERS)
                    if (biome_grid == i).mean() > TRADER_BIOME_MIN_SHARE}
         trader_allowed = towns.trader_biomes(trader_names, present)
@@ -979,6 +984,14 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
         i = biome_grid[min(n - 1, max(0, int((z + map_size / 2) * n / map_size))),
                        min(m - 1, max(0, int((x + map_size / 2) * m / map_size)))]
         return towns.BIOME_TIERS[i] if i >= 0 else None
+
+    ties = {}
+    if biome_grid is not None:
+        for p in regular:
+            for part, homes in (biome_ties or {}).items():
+                if part in p["name"].lower():
+                    ties[p["name"]] = ties.get(p["name"], frozenset()) | frozenset(homes)
+    biome_rules = towns.BiomeRules(ties, biome_at) if ties else None
 
     trader_pool = towns.TraderPool(traders, uses, biome_at, trader_allowed)
 
@@ -1057,6 +1070,8 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
         x, z = int(x), int(z)
         fx, fz = footprint(poi, rot)
         if poi["name"] in limits and limited_placed.get(poi["name"], 0) >= limits[poi["name"]]:
+            return False
+        if biome_rules and not biome_rules.allows_at(poi["name"], x + fx / 2, z + fz / 2):
             return False
         trader = poi["name"] in trader_names
         if trader:
@@ -1182,7 +1197,7 @@ def pack_cities(world_dir, map_size=8192, poi_db_path="poi_db.json", style_prese
         budget = None if target_pois is None else target_pois - len(placed)
         if budget is not None and budget <= 0:
             break
-        pools = towns.district_pools(regular, st.kind, uses, plan.tags, limits)
+        pools = towns.district_pools(regular, st.kind, uses, plan.tags, limits, biome_rules)
         towns.fill_settlement(rng, st, pools, try_place, traders=trader_pool, budget=budget,
                               trader_plan=tplan)
     in_town = len(placed)

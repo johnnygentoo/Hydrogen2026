@@ -173,6 +173,12 @@ class HydrogenWindow(QMainWindow):
         self.streets = self.dropdown("Street Layout", core.STREET_LABELS, 0)
         self.highways = self.dropdown("Highway Network", core.HIGHWAY_LABELS, 1)
         self.routes = self.dropdown("Highway Routes", core.ROUTE_LABELS, 1)
+        self.poi_biomes = QCheckBox("Match buildings to biomes")
+        self.poi_biomes.setToolTip(
+            "Burnt rubble stays in the burnt forest, craters in the wasteland, as in the game.\n"
+            "Off: any building in any biome.")
+        self.poi_biomes.setChecked(True)
+        self.col.addWidget(self.poi_biomes)
 
         self.title("Start Position & Traders")
         self.start = self.dropdown("Start Biome", core.START_BIOME_LABELS, 0)
@@ -389,6 +395,7 @@ class HydrogenWindow(QMainWindow):
             river_course=self.river_course.currentIndex(),
             highways=self.highways.currentIndex(), routes=self.routes.currentIndex(),
             town_shape=self.shape.currentIndex(), streets=self.streets.currentIndex(),
+            pois_by_biome=self.poi_biomes.isChecked(),
             start_biome=self.start.currentIndex(),
             trader_near_spawn=self.near_trader.isChecked(),
             trader_by_biome=self.trader_biomes.isChecked(),

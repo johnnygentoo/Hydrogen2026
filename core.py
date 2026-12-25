@@ -119,6 +119,8 @@ class BakeSettings:
     trader_near_spawn: bool = True
     # Each trader in its own biome, as the game's quest chain expects.
     trader_by_biome: bool = True
+    # Buildings the game ties to a biome (burnt rubble, craters) stay in it.
+    pois_by_biome: bool = True
     start_biome: int = 0          # index into BIOME_KEYS
     mod_paths: list = field(default_factory=list)
     # None means "fill whatever the road network can hold". A constant 1500 was
@@ -302,23 +304,40 @@ def town_plan(settings):
     return plan
 
 
-def game_max_counts(mod_paths):
-    """{part of a prefab name: most the game allows on one map}, from the
-    rwgmixer.xml beside any Prefabs folder that has one."""
-    counts = {}
+def _game_prefab_rules(mod_paths):
+    """Every prefab_spawn_adjust rule in the rwgmixer.xml beside any Prefabs
+    folder that has one, as (part of a prefab name, the rule's element)."""
+    rules = []
     for d in mod_paths or []:
         path = os.path.join(os.path.dirname(os.path.expanduser(d).rstrip("/\\")),
                             "Config", "rwgmixer.xml")
         if not os.path.isfile(path):
             continue
         try:
-            for rule in ET.parse(path).getroot().iter("prefab_spawn_adjust"):
-                part, most = rule.get("partial_name"), rule.get("max_count")
-                if part and most:
-                    counts[part.lower()] = int(most)
-        except (ET.ParseError, OSError, ValueError) as exc:
-            log.warning("could not read building limits from %s: %s", path, exc)
-    return counts
+            rules += [(r.get("partial_name").lower(), r)
+                      for r in ET.parse(path).getroot().iter("prefab_spawn_adjust")
+                      if r.get("partial_name")]
+        except (ET.ParseError, OSError) as exc:
+            log.warning("could not read building rules from %s: %s", path, exc)
+    return rules
+
+
+def game_max_counts(mod_paths):
+    """{part of a prefab name: most the game allows on one map}."""
+    return {part: int(r.get("max_count")) for part, r in _game_prefab_rules(mod_paths)
+            if (r.get("max_count") or "").strip().isdigit()}
+
+
+def game_biome_ties(mod_paths):
+    """{part of a prefab name: the BIOME_KEYS the game lets it stand in}."""
+    keys = {k.replace("_", ""): k for k in BIOME_KEYS}      # the game: burntforest
+    ties = {}
+    for part, r in _game_prefab_rules(mod_paths):
+        homes = {keys[t.strip().lower()] for t in (r.get("biomeTags") or "").split(",")
+                 if t.strip().lower() in keys}
+        if homes:
+            ties[part] = ties.get(part, set()) | homes
+    return ties
 
 
 def find_traders(mod_paths):
@@ -447,7 +466,8 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
              settings.towns, settings.town_shape, settings.streets, settings.traders,
              settings.trader_place, settings.trader_spacing, settings.roadside_traders,
              seed)
-    log.info("bake trader names=%s by_biome=%s near_spawn=%s start=%s",
+    log.info("bake pois_by_biome=%s trader names=%s by_biome=%s near_spawn=%s start=%s",
+             settings.pois_by_biome,
              "all" if settings.trader_names is None else ",".join(settings.trader_names),
              settings.trader_by_biome, settings.trader_near_spawn,
              _pick(BIOME_KEYS, settings.start_biome))
@@ -524,7 +544,8 @@ def bake(settings, on_progress=None, should_cancel=None, poi_db_path=None):
             plan=plan, start_zone=None if zone is None else _coarse(zone),
             spawn_wanted=boilerplate.spawn_count(settings.size), trader_sink=trader_at,
             biome_array=biome_rgb, start_biome=zone_biome or start_biome,
-            warnings=trader_warnings, max_counts=game_max_counts(settings.mod_paths))
+            warnings=trader_warnings, max_counts=game_max_counts(settings.mod_paths),
+            biome_ties=game_biome_ties(settings.mod_paths) if settings.pois_by_biome else None)
         for w in trader_warnings:
             warn(w)
         # A causeway may have been built over a flood seed.

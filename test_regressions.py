@@ -1121,6 +1121,40 @@ def t_max_counts(tmp):
         assert text.count('"house_01"') > 50
 
 
+@test("buildings the game ties to a biome stay in it, and the switch frees them")
+def t_poi_biomes(tmp):
+    import core
+    os.makedirs(os.path.join(tmp, "Data", "Config"))
+    with open(os.path.join(tmp, "Data", "Config", "rwgmixer.xml"), "w") as f:
+        f.write('<rwgmixer><prefab_spawn_adjust partial_name="Rubble_" biomeTags="burntforest"/>'
+                '<prefab_spawn_adjust partial_name="mill" biomeTags="forest,snow, wasteland"/>'
+                '<prefab_spawn_adjust partial_name="gas" min_count="5"/></rwgmixer>')
+    ties = core.game_biome_ties([os.path.join(tmp, "Data", "Prefabs")])
+    assert ties == {"rubble_": {"burnt_forest"}, "mill": {"forest", "snow", "wasteland"}}, ties
+    db = os.path.join(tmp, "db.json")
+    with open(db, "w") as f:
+        json.dump([{"name": n, "path": "", "size_x": 30, "size_y": 10, "size_z": 30,
+                    "y_offset": 0, "tags": ["rural", "wilderness", "residential"]}
+                   for n in ("rubble_01", "mill_01", "house_01")], f)
+    bands = np.zeros((512, 512, 3), dtype=np.uint8)
+    for i, b in enumerate(towns.BIOME_TIERS):
+        bands[:, i * 512 // 5:(i + 1) * 512 // 5] = mg.BIOME_COLORS[b]
+
+    def where(rules):
+        out = poi_packer.pack_cities(tmp, map_size=4096, poi_db_path=db, seed=4,
+                                     wilderness_pois=300, biome_array=bands, biome_ties=rules)
+        got = {}
+        for n, x in re.findall(r'name="(\w+)_01" position="(-?\d+),', open(out).read()):
+            px = bands[0, (int(x) + 15 + 2048) // 8]
+            got.setdefault(n, set()).add(next(
+                b for b in towns.BIOME_TIERS if (px == mg.BIOME_COLORS[b]).all()))
+        return got
+    got = where(ties)
+    assert got == {"rubble": {"burnt_forest"}, "mill": {"forest", "snow", "wasteland"},
+                   "house": set(towns.BIOME_TIERS)}, got
+    assert where(None)["rubble"] == set(towns.BIOME_TIERS)
+
+
 @test("the building list does not depend on the order the disk lists files in")
 def t_scan_order(tmp):
     import poi_parser
