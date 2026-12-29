@@ -380,13 +380,14 @@ def check_world(world_dir, deep=True):
                     x, y, z = int(x), int(y), int(z)
                     if not (-half <= x < half and -half <= z < half):
                         dry += 1
-                    elif int(h[z + half, x + half]) / 256.0 >= y:
+                    # Solid up to floor(h + 0.5); water fills to block y + 1.
+                    elif int(int(h[z + half, x + half]) / 256.0 + 0.5) > y:
                         dry += 1
                 if dry:
                     problems.append(Problem(
                         WARN, "water-seed-on-land",
-                        f"{dry} of {len(seeds)} water seeds sit on terrain at or "
-                        f"above their own surface level; those lakes will not fill."))
+                        f"{dry} of {len(seeds)} water seeds sit on terrain above "
+                        f"their own surface level; those lakes will not fill."))
         except Exception as e:
             problems.append(Problem(WARN, "water-info-unreadable", str(e)))
 

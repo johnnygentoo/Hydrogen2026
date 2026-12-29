@@ -428,9 +428,11 @@ CHAIN_OPEN_TRIES = 60
 def build_crossings(height, water_mask, water_levels, roads):
     """
     Raises a causeway wherever a highway crosses water: the road and its
-    shoulders become dry ground one block above the surface they cross, and
-    leave the water mask and the level map. Both sides of a causeway keep the
-    same level, so neither drains into the other. Returns cells filled.
+    shoulders become dry ground just above the surface they cross, and leave
+    the water mask and the level map. Its sides slope into the water and the
+    bed beside it is raised into a shelf, so a swimmer can climb out onto it.
+    Both sides of a causeway keep the same level, so neither drains into the
+    other. Returns cells filled.
     """
     from PIL import Image, ImageDraw
     if water_mask is None or not water_mask.any() or not roads.trunk_count:
@@ -460,6 +462,13 @@ def build_crossings(height, water_mask, water_levels, roads):
     water_mask[zs, xs] = False
     if water_levels is not None:
         water_levels[zs, xs] = 0
+        # Outermost cells first: the lip a bank has, then up to the deck.
+        filled = np.zeros(height.shape, dtype=bool)
+        filled[zs, xs] = True
+        edge = map_generator._dilate8(water_mask)[zs, xs]
+        lip = ((lv[edge] + map_generator.SHORE_LIP) * DTM_UNITS_PER_BLOCK).astype(np.uint16)
+        height[zs[edge], xs[edge]] = np.minimum(height[zs[edge], xs[edge]], lip)
+        map_generator.shelve_beside(height, water_levels, filled)
     return int(zs.size)
 
 

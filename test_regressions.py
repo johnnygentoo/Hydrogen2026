@@ -34,6 +34,63 @@ SEED = 20260924
 _results = []
 
 
+def solid_to(h):
+    """The top solid block at a terrain height (dtm units), as the game
+    computes it. A splat4 level L is water up to and including block L + 1,
+    so ground holds water in from solid_to >= L + 1 and is under water below
+    that."""
+    return np.floor(np.asarray(h) / 256.0 + 0.5)
+
+
+def shore_steps(h, levels):
+    """The step (blocks) between every water cell and the dry ground beside
+    it, and between neighbouring water cells within three of the shore."""
+    b, wet = h / 256.0, levels > 0
+    near = mg._dilate8(mg._dilate8(mg._dilate8(~wet)))
+    out, bed = [], []
+    for p, q in (((slice(1, None), slice(None)), (slice(None, -1), slice(None))),
+                 ((slice(None), slice(1, None)), (slice(None), slice(None, -1)))):
+        step = np.abs(b[p] - b[q])
+        out.append(step[wet[p] != wet[q]])
+        bed.append(step[wet[p] & wet[q] & near[p] & near[q]])
+    return np.concatenate(out), np.concatenate(bed)
+
+
+def stranded(h, levels, far=60, step=1.0):
+    """Share of shore ground from which nobody can walk `far` blocks inland
+    without a step steeper than `step` (45 degrees). An island or spit with
+    no ground that far from water is not counted: the sea is its only way
+    off whatever its shores are like."""
+    b, dry = h / 256.0, levels == 0
+    ring = mg._dilate8(~dry) & dry
+    near = ~dry
+    for _ in range(far):
+        near = mg._dilate8(near)
+    if not (~near).any():
+        return 0.0
+
+    def reach(limit):
+        n = b.shape[1]
+        flat, ok = b.ravel(), dry.ravel()
+        got = (~near).ravel().copy()
+        # Only the walking front moves; every cell is stepped from once.
+        front = np.flatnonzero((~near) & mg._dilate8(near))
+        while front.size:
+            z, x = np.divmod(front, n)
+            new = []
+            for keep, off in ((z > 0, -n), (z < b.shape[0] - 1, n), (x > 0, -1), (x < n - 1, 1)):
+                p = front[keep]
+                q = p + off
+                q = q[ok[q] & ~got[q] & (np.abs(flat[q] - flat[p]) <= limit)]
+                got[q] = True
+                new.append(q)
+            front = np.concatenate(new)
+        return got.reshape(b.shape)
+    main = ring & reach(1e9)
+    assert main.any(), "no shore to walk away from"
+    return float((main & ~reach(step)).sum()) / max(1, int(main.sum()))
+
+
 def test(name):
     def deco(fn):
         _results.append((name, fn))
@@ -594,8 +651,8 @@ def t_lakes(tmp):
         comp = labels == lab
         rim = mg._dilate8(comp) & ~comp
         y = next(iter(ys))
-        assert h[rim].min() / 256.0 >= y + 1, f"lake {lab} spills over its rim"
-        assert h[comp].max() / 256.0 < y, f"lake {lab} has bed above its surface"
+        assert solid_to(h[rim]).min() >= y + 1, f"lake {lab} spills over its rim"
+        assert solid_to(h[comp]).max() <= y, f"lake {lab} has bed above its surface"
     boilerplate.generate_water_info(tmp, seeds)
     text = open(os.path.join(tmp, "water_info.xml")).read()
     assert text.count("<Water pos=") == len(seeds)
@@ -778,9 +835,9 @@ def t_lakes_survive_packing(tmp):
                 continue   # under a causeway
             comp = labels == labels[z + half, x + half]
             rim = mg._dilate8(comp) & ~comp
-            assert h[rim].min() / 256.0 >= y + 1, \
+            assert solid_to(h[rim]).min() >= y + 1, \
                 f"preset {preset}: a lake at y={y} spills over its rim"
-            assert h[comp].max() / 256.0 < y, \
+            assert solid_to(h[comp]).max() <= y, \
                 f"preset {preset}: a lake at y={y} has bed above its surface"
 
 
@@ -901,7 +958,7 @@ def t_splat4_water(tmp):
     assert not s4[:, :, [0, 1, 3]].any(), "splat4 R, G and A must stay 0"
     blue = mg.north_up(s4[:, :, 2])   # the file is north-up
     assert ((blue > 0) == mask).all(), "splat4 water differs from the water mask"
-    assert (h[mask] / 256.0 < blue[mask]).all(), "splat4 marks water on dry ground"
+    assert (solid_to(h[mask]) <= blue[mask]).all(), "splat4 marks water on dry ground"
     half = size // 2
     for x, y, z in seeds:
         assert blue[z + half, x + half] == y, "a flood seed disagrees with splat4's level"
@@ -1356,12 +1413,13 @@ def t_bedrock_floor(tmp):
         assert (n > 0) == expect, f"y_offset {offset}: {n} placed"
 
 
-@test("shores are walkable: no gorge, no wall, a block up out of the water")
+@test("shores are walkable: a swimmer wades out and walks inland, no wall anywhere")
 def t_walkable_shores(tmp):
     # Rivers took the level of the lowest ground on their whole course and
     # climbed out at 1.5 blocks per block, and lakes dropped two to four
-    # blocks at the edge: a river crossed on foot meant jumping eight blocks
-    # down and finding no way back up the other side.
+    # blocks at the edge. The fix graded the bank and never looked at the
+    # waterline: bed one block under the level, bank one over it, a sheer two
+    # block wall at every shore of every map, met while swimming.
     size = 2048
     _, _, h = mg.generate_heightmap(tmp, size=size, elev_mode=3, seed=[SEED],
                                     landform={"ranges": 2, "canyons": 3})
@@ -1371,6 +1429,17 @@ def t_walkable_shores(tmp):
     wet = levels > 0
     assert wet.any()
     hb = h / 256.0
+    # Out of the water: under 30 degrees, where the game starts to slide a
+    # player back, from the bed to the bank and along the wading shelf.
+    out, bed = shore_steps(h, levels)
+    assert out.max() <= 0.57, f"a {out.max():.2f} block step at the water's edge"
+    assert bed.max() <= 0.75, f"a {bed.max():.2f} block step on the wading shelf"
+    # The shelf: at least a block of water, and shallow enough to stand in
+    # (a player swims in more than 1.2 blocks) at the very edge.
+    surface = levels[wet] + 1.0
+    assert (solid_to(h[wet]) <= levels[wet]).all(), "a bed cell stands out of the water"
+    edge = (wet & mg._dilate8(~wet))[wet]
+    assert (surface - hb[wet])[edge].max() <= 1.2, "the water's edge is too deep to stand in"
     # Ring by ring from the water's edge.
     cur, done = levels.copy(), wet.copy()
     ring = np.zeros(h.shape, dtype=np.int16)
@@ -1379,9 +1448,9 @@ def t_walkable_shores(tmp):
         new = (cur > 0) & ~done
         done |= new
         ring[new] = k
-    beside = ring == 1
-    assert (hb[beside] <= cur[beside] + 1.0 + 1e-6).all(), "a shore stands more than a block above its water"
-    assert (hb[beside] >= cur[beside] + 1.0 - 1e-6).all(), "a shore is below its water: it would spill"
+        if k == 1:
+            assert (solid_to(h[new]) >= cur[new] + 1).all(), "a shore is too low: it would spill"
+            assert (hb[new] <= cur[new] + mg.SHORE_LIP + 0.01).all(), "a shore stands over its water"
     near = (ring > 0)
     for a, b in (((slice(1, None), slice(None)), (slice(None, -1), slice(None))),
                  ((slice(None), slice(1, None)), (slice(None), slice(None, -1)))):
@@ -1392,9 +1461,29 @@ def t_walkable_shores(tmp):
         was = np.abs(before[a] - before[b])[both]
         worst = float((step - np.maximum(1.0, was)).max())
         assert worst <= 0.01, f"water carving made a step {worst:.1f} blocks too steep to walk"
-    # Rivers are wading depth, lakes deepen away from the shore.
-    depth = levels[wet] - hb[wet]
-    assert depth.min() >= 0.99 and np.percentile(depth, 5) <= 3.0, np.percentile(depth, [0, 5])
+    lost = stranded(h, levels)
+    assert lost < 0.01, f"{lost:.1%} of the shore has no way inland on foot"
+
+
+@test("a finished map keeps its shores: towns, roads and causeways leave no wall")
+def t_walkable_after_packing(tmp):
+    # A causeway stood straight up out of whatever depth it crossed: 23
+    # blocks on a 16384 map.
+    size = 2048
+    crossed = 0
+    for seed in (SEED, SEED + 3):
+        _, _, h = mg.generate_heightmap(tmp, size=size, water_mode=3, seed=seed)
+        mask, _, levels = mg.carve_water(h, 3, seed=seed)
+        before = mask.copy()
+        poi_packer.pack_cities(tmp, map_size=size, poi_db_path=DB, seed=2, target_pois=600,
+                               water_mask=mask, height_array=h, water_levels=levels)
+        crossed += int((before & ~mask).sum())
+        out, bed = shore_steps(h, levels)
+        assert out.max() <= 0.57, f"a {out.max():.2f} block step at the water's edge"
+        assert bed.max() <= 0.75, f"a {bed.max():.2f} block step on the wading shelf"
+        lost = stranded(h, levels)
+        assert lost < 0.01, f"{lost:.1%} of the shore has no way inland on foot"
+    assert crossed, "no causeway to test with"
 
 
 @test("landforms are independent: each on its own, none forced, craters alone")

@@ -83,17 +83,19 @@ Worlds are written to:
   the map, Mixed sizes, or Big lakes in the lowlands), **Rivers** (None, Few,
   Default, Many), **River Width** (Creeks, Default, Wide) and **River Course**
   (Direct, Winding, Very winding). Basins are carved into real lakes with a
-  level surface and a rim above it: a block deep at the edge, shelving to
-  vanilla's ~20 blocks in the middle. Rivers follow the valleys, join one
+  level surface and a rim that holds it: ankle to waist deep at the edge,
+  shelving to vanilla's ~20 blocks in the middle. Rivers follow the valleys, join one
   another as tributaries, and are a few blocks deep so they can be waded or
   swum. A river never runs more than 40 blocks below the ground it passes;
   where a ridge is higher it ends and starts again beyond. Every shore is
-  graded so you can walk out of the water: the bank is a block above the
-  surface and climbs at most 0.6 blocks per block for the first 16 blocks,
-  getting steeper only gradually after that. Each body's surface level is
+  graded so a new character with no tools can swim up to it, stand and walk
+  out: the bed slopes up to a bank level with the water, under 30 degrees
+  (where the game starts to slide you back) for the first 16 blocks, and never
+  over 45 on the way up to the top of whatever stands behind it. Each body's surface level is
   written to `splat4.png`'s blue channel, which is how every RWG world the
   game ships stores its water, and flood seeds go to `water_info.xml` as
-  well. Highways cross water on causeways; no building is placed in it.
+  well. Highways cross water on causeways with
+  sloped sides you can climb out onto; no building is placed in it.
 - **Biomes** — relative weights for the five game biomes: forest, burnt forest,
   desert, snow, wasteland.
 - **Architectural style** — five town plans: Standard (the game's own

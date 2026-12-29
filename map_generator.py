@@ -433,19 +433,32 @@ def water_mask_from_height(height_array, water_mode, basin_blocks=None, share=No
 # Coarse grid used to find lake components; the basin field is smoothed at
 # 32-block scale so nothing is lost at 4.
 LAKE_LABEL_CELL = 4
-# Water depth (blocks) against distance from the shore (blocks). Vanilla's
+# How the game reads these files (from its own code, V3.5): a terrain height h
+# is solid up to block floor(h + 0.5), its surface at h + 1; a splat4 level L
+# fills every column with water up to and including block L + 1, so the
+# water's surface is at L + 2. Bed and bank therefore meet the surface at
+# h = L + 1, not L. A player swims in more than ~1.2 blocks of water, slides
+# back down ground steeper than 30 degrees and cannot stand on ground steeper
+# than 63.8.
+#
+# Bed height below the level (blocks) against distance from the shore
+# (blocks); negative is above the level but still under water. Vanilla's
 # water is deep: sampling splat4 against dtm.raw in Pregen08k01/08k02 gives a
 # median depth of 22 blocks, 9-12 deep one block out from the shore and
 # ~0.3 deeper per block after that, down to 29. Copying that edge made every
 # shore a wall: a swimmer came up against ground two to four blocks over
-# their head and could not climb out. Lakes now shelve -- a block deep at the
-# edge, wading depth for the first few blocks -- and reach vanilla's depth in
-# the middle.
-LAKE_DEPTH_KNOTS = ((1, 1.0), (2, 1.5), (4, 3.0), (8, 7.0), (16, 13.0),
-                    (30, 19.5), (45, 22.0))
+# their head and could not climb out. Starting the bed one block under the
+# level and the bank one over it was no better: two blocks of sheer wall at
+# every shore, met while swimming. Lakes now shelve from ankle depth, under 30
+# degrees until the player is well afloat, and reach vanilla's depth in the
+# middle.
+LAKE_DEPTH_KNOTS = ((1, -0.2), (2, 0.05), (3, 0.4), (6, 1.9), (8, 3.4), (16, 11.0),
+                    (30, 19.0), (45, 22.0))
 # Rivers are for crossing: shallow at the banks and a few blocks in the
 # channel, deepening only on the widest.
-RIVER_DEPTH_KNOTS = ((1, 1.0), (3, 2.0), (6, 3.5), (10, 5.0), (16, 6.5))
+# The same as a lake for the first 6 blocks, so there is no ledge where the two
+# meet.
+RIVER_DEPTH_KNOTS = ((1, -0.2), (2, 0.05), (3, 0.4), (6, 1.9), (10, 3.7), (16, 5.5))
 LAKE_MIN_DEPTH = min(LAKE_DEPTH_KNOTS[0][1], RIVER_DEPTH_KNOTS[0][1])
 LAKE_MAX_DEPTH = LAKE_DEPTH_KNOTS[-1][1]
 LAKE_EROSION_STEPS = LAKE_DEPTH_KNOTS[-1][0]
@@ -899,34 +912,45 @@ def _simplify_cells(path, tolerance):
 # much coarser. Eroding a map-wide river system 45 times at full resolution
 # took ten seconds on an 8192 map.
 SHORE_EXACT = 8
+# The bed follows the depth table exactly this far out, hollows filled in;
+# further out it is only ever cut deeper.
+SHELF_WIDTH = 8
 SHORE_COARSE = 4
 
 
-def _shore_distance(comp, open_edge):
+def _erode_open(m):
+    """4-neighbour erosion that takes everything outside the array as set."""
+    out = m.copy()
+    out[1:] &= m[:-1]
+    out[:-1] &= m[1:]
+    out[:, 1:] &= m[:, :-1]
+    out[:, :-1] &= m[:, 1:]
+    return out
+
+
+def _shore_distance(comp):
     """Blocks from each water cell to the nearest dry cell (4-connected),
-    capped at LAKE_EROSION_STEPS + 1. open_edge marks cells on the map edge,
-    which are not shore."""
+    capped at LAKE_EROSION_STEPS + 1. Water that reaches the side of comp runs
+    off the map there, which is not shore. The cells along that side are still
+    beside whatever dry ground is on it: counting them all as open water cut
+    the lake's full depth against the bank at the map's edge."""
     dist = np.zeros(comp.shape, dtype=np.int16)
     cur = comp
     for k in range(1, SHORE_EXACT + 1):
-        nxt = _erode4(cur) | (cur & open_edge)
+        nxt = _erode_open(cur)
         dist[cur & ~nxt] = k
         cur = nxt
         if not cur.any():
             return dist
     f = SHORE_COARSE
     zn, xn = -(-comp.shape[0] // f), -(-comp.shape[1] // f)
-    pad = np.zeros((zn * f, xn * f), dtype=bool)
-    pad[:comp.shape[0], :comp.shape[1]] = comp
-    edge = np.zeros_like(pad)
-    edge[:comp.shape[0], :comp.shape[1]] = open_edge
+    pad = np.pad(comp, ((0, zn * f - comp.shape[0]), (0, xn * f - comp.shape[1])), mode="edge")
     small = pad.reshape(zn, f, xn, f).all(axis=(1, 3))
-    small_edge = edge.reshape(zn, f, xn, f).any(axis=(1, 3))
     sd = np.zeros(small.shape, dtype=np.int16)
     cur_s = small
     steps = -(-(LAKE_EROSION_STEPS + 1) // f) + 1
     for k in range(1, steps + 1):
-        nxt = _erode4(cur_s) | (cur_s & small_edge)
+        nxt = _erode_open(cur_s)
         sd[cur_s & ~nxt] = k
         cur_s = nxt
         if not cur_s.any():
@@ -939,16 +963,21 @@ def _shore_distance(comp, open_edge):
 
 
 # Every shore is graded so that wherever a player comes out of the water they
-# can walk up the bank: ground beside water is cut to a block above it, and
+# can walk up the bank: ground beside water is cut to SHORE_LIP above its level
+# (level with the surface, and solid high enough to hold the water in), and
 # each ring further out may rise only so far above the ring inside it --
 # SHORE_RAMP_SLOPE for the first SHORE_FULL blocks, then steeper, up to
-# SHORE_MAX_SLOPE (about a canyon wall's own pitch) by SHORE_RAMP. The ramp
-# follows the ground and stops cutting wherever it meets it, so a lake in a
-# canyon gets a beach under its walls rather than a new cliff behind it.
+# SHORE_MAX_SLOPE by SHORE_RAMP. The ramp follows the ground and stops cutting
+# wherever it meets it. Where a wall still stands over it at SHORE_RAMP it goes
+# on up until it reaches the top (SHORE_REACH at most): letting it steepen to
+# a canyon wall's own pitch instead walled in a quarter of the shore of a map
+# with canyons.
 SHORE_RAMP = 48
 SHORE_FULL = 16
-SHORE_RAMP_SLOPE = 0.6
-SHORE_MAX_SLOPE = 4.0
+SHORE_LIP = 0.6
+SHORE_RAMP_SLOPE = 0.5
+SHORE_MAX_SLOPE = 0.95         # under 45 degrees; the game's limit is 63.8
+SHORE_REACH = 256
 
 
 def _max3(a):
@@ -968,7 +997,7 @@ def _grade_shores(height, levels, reach=SHORE_RAMP, full=SHORE_FULL,
     Cuts the land around water (levels, uint8 [z, x], 0 on land) down to a
     walkable ramp, in place, ring by ring outward from the water. A cell k
     blocks out is held to its lowest already-graded neighbour plus the
-    ring's slope, and never below a block above the highest water within k
+    ring's slope, and never below SHORE_LIP above the highest water within k
     blocks, so every cell beside a body of water stays above it: the ramp
     opens no gap for water to spill through. Only ever lowers ground.
 
@@ -978,8 +1007,8 @@ def _grade_shores(height, levels, reach=SHORE_RAMP, full=SHORE_FULL,
     if not wet.any():
         return
     rise = [0.0] + [slope if k <= full else
-                    slope + (steepest - slope) * (k - full) / float(reach - full)
-                    for k in range(1, reach + 1)]
+                    slope + (steepest - slope) * min(1.0, (k - full) / float(reach - full))
+                    for k in range(1, SHORE_REACH + 1)]
     nz, nx = levels.shape
     w = nx + 2
     # Padded by one cell all round, flat; the border counts as done so no
@@ -996,21 +1025,22 @@ def _grade_shores(height, levels, reach=SHORE_RAMP, full=SHORE_FULL,
     zs, xs = np.nonzero(shore)
     front = (zs + 1).astype(np.int64) * w + (xs + 1)
     flat_h = height.reshape(-1)
-    for k in range(1, reach + 1):
+    for k in range(1, SHORE_REACH + 1):
         cand = (front[:, None] + offs[None, :]).ravel()
         cand = np.unique(cand[~done[cand]])
         if cand.size == 0:
             break
         around = cand[:, None] + offs[None, :]
         level = lev[around].max(axis=1)
-        floor = (level.astype(np.float32) + 1.0) * 256.0
+        floor = (level.astype(np.float32) + SHORE_LIP) * 256.0
         if k == 1:
             cap = floor
         else:
             below = ramp[around].min(axis=1).astype(np.float32)
             cap = np.maximum(floor, below + rise[k] * 256.0)
         inner = (cand // w - 1) * nx + (cand % w - 1)
-        got = np.minimum(flat_h[inner].astype(np.float32), cap).astype(np.uint16)
+        ground = flat_h[inner]
+        got = np.minimum(ground.astype(np.float32), cap).astype(np.uint16)
         ramp[cand] = got
         if k > 1:
             # Once more against the ring itself: a neighbour on the same ring
@@ -1021,7 +1051,43 @@ def _grade_shores(height, levels, reach=SHORE_RAMP, full=SHORE_FULL,
         flat_h[inner] = got
         lev[cand] = level
         done[cand] = True
-        front = cand
+        # Past the ramp proper, on only where there is still a wall to climb.
+        front = cand if k < reach else cand[got < ground]
+
+
+# Water beside a causeway is made shallow this far out: a shelf like any other
+# shore's, then a slope down to the bed the lake already had.
+SHELF_REACH = 20
+SHELF_DROP = 2.0
+
+
+def shelve_beside(height, levels, dry):
+    """
+    Raises the bed beside new dry ground (dry, bool [z, x]) into a shelf a
+    swimmer can stand on and walk out of, in place. A causeway laid through
+    the middle of a lake otherwise rises sheer from the lake's full depth.
+    Only ever raises water cells, and never out of the water.
+    """
+    size_z, size_x = height.shape
+    front = np.flatnonzero((dry & _dilate8(levels > 0)).ravel())
+    if front.size == 0:
+        return
+    flat_h, flat_l = height.reshape(-1), levels.reshape(-1)
+    seen = np.zeros(flat_h.size, dtype=bool)
+    d = np.array([k[0] for k in LAKE_DEPTH_KNOTS], dtype=np.float32)
+    v = np.array([k[1] for k in LAKE_DEPTH_KNOTS], dtype=np.float32)
+    for k in range(1, SHELF_REACH + 1):
+        z, x = np.divmod(front, size_x)
+        near = np.concatenate([(front - size_x)[z > 0], (front + size_x)[z < size_z - 1],
+                               (front - 1)[x > 0], (front + 1)[x < size_x - 1]])
+        near = np.unique(near[(flat_l[near] > 0) & ~seen[near]])
+        if near.size == 0:
+            return
+        seen[near] = True
+        below = np.interp(min(k, SHELF_WIDTH), d, v) + SHELF_DROP * max(0, k - SHELF_WIDTH)
+        shelf = np.maximum((flat_l[near] - below) * 256.0, 0.0)
+        flat_h[near] = np.maximum(flat_h[near], shelf.astype(np.uint16))
+        front = near
 
 
 def carve_water(height, water_mode, basin_blocks=None, seed=None, plan=None):
@@ -1099,23 +1165,13 @@ def carve_water(height, water_mode, basin_blocks=None, seed=None, plan=None):
             continue
         level = min(level, 255)
 
-        # Distance to the shore, in blocks, by repeated erosion. Water running
-        # off the map edge is not shore: erosion treats the edge as open.
-        open_edge = np.zeros_like(comp)
-        if z0 == 0:
-            open_edge[0, :] = True
-        if z1 == size:
-            open_edge[-1, :] = True
-        if x0 == 0:
-            open_edge[:, 0] = True
-        if x1 == size:
-            open_edge[:, -1] = True
-        dist = _shore_distance(comp, open_edge)
+        # Distance to the shore, in blocks. comp has a dry margin on every
+        # side that is not the map's own edge.
+        dist = _shore_distance(comp)
         # Only the water cells: a river system spans the whole map, and full
         # float32 depth and bed arrays over its bounding box cost 2 GB at 16384.
         cz, cx = np.nonzero(comp)
         d = dist[cz, cx]
-        del open_edge
         depth = np.interp(d, knot_d, knot_v).astype(np.float32)
         if river is not None:
             # River channel outside the lakes: shallow enough to wade.
@@ -1123,9 +1179,13 @@ def carve_water(height, water_mode, basin_blocks=None, seed=None, plan=None):
             if in_river.any():
                 depth[in_river] = np.interp(d[in_river], river_d, river_v)
         bed = np.maximum(level - depth, 1.0) * 256.0
-        h[cz, cx] = np.minimum(h[cz, cx].astype(np.float32), bed).astype(np.uint16)
+        # Close to the shore the bed is the shelf exactly, filled where a
+        # natural hollow or a river's cut had left a drop.
+        shelf = d <= SHELF_WIDTH
+        bed = np.where(shelf, bed, np.minimum(h[cz, cx].astype(np.float32), bed))
+        h[cz, cx] = bed.astype(np.uint16)
         levels[z0:z1, x0:x1][cz, cx] = level
-        del depth, bed
+        del depth, bed, shelf
 
         # Flood seeds: a grid across the interior, or the single deepest cell.
         keep = d >= 3
